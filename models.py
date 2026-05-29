@@ -106,7 +106,12 @@ class ImageUploadResponse(BaseModel):
     success: bool
     imageUrl: str
     message: str
-    
+class SyncProfileRequest(BaseModel):
+    wallet_address: str
+    username:       Optional[str] = ""
+    avatar_url:     Optional[str] = ""
+    email:          Optional[str] = ""
+        
 class NotificationOut(BaseModel):
     id: str
     type: str

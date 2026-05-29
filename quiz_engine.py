@@ -1,7 +1,8 @@
 """
-quiz_engine.py  (Zcash edition)
-────────────────────────────────
-Self-contained quiz logic: AI question generation, the async game loop,
+quiz_engine.py  (Zcash edition) — Kimi K2.6 primary, Gemini fallback, Groq final fallback
+─────────────────────────────────────────────────────────────────────────────────────────
+Self-contained quiz logic: AI question generation via Kimi K2.6 (primary),
+Gemini (fallback), or Groq (final fallback), plus the async game loop
 and per-question scoring.
 
 On-chain resolution (Zcash)
@@ -11,8 +12,9 @@ After the game ends the engine calls zcash_engine to settle funds:
   • Tie           → refund_both(p1, p2, stake_per_player, code)
 
 Required env vars:
-  GEMINI_API_KEY         (primary AI)
-  GROQ_API_KEY           (fallback AI)
+  MOONSHOT_API_KEY       (Kimi K2.6 — primary AI for quiz generation)
+  GEMINI_API_KEY         (Gemini — fallback AI)
+  GROQ_API_KEY           (Groq — final fallback AI)
   ZCASH_RPC_URL          zcashd node
   ZCASH_RPC_USER
   ZCASH_RPC_PASSWORD
@@ -36,12 +38,20 @@ logger = logging.getLogger(__name__)
 
 # ─── AI config ────────────────────────────────────────────────────────────────
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+# Primary: Kimi K2.6 (Moonshot)
+MOONSHOT_API_KEY = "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"
+MOONSHOT_URL  = "https://openrouter.ai/api/v1/chat/completions"
+MOONSHOT_MODEL = "moonshotai/kimi-k2"
+
+# Fallback 1: Gemini
+GEMINI_API_KEY ="AIzaSyCT-K37Qz6AHSXOcM-a7AWSn7bkXRnJ174"
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta"
     "/models/gemini-2.5-flash:generateContent"
 )
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+# Fallback 2: Groq
+GROQ_API_KEY = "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"
 GROQ_URL     = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL   = "llama-3.3-70b-versatile"
 
@@ -59,7 +69,36 @@ SPEED_BONUS = 500
 
 # ─── AI Question Generation ───────────────────────────────────────────────────
 
+async def _call_moonshot(prompt: str) -> dict:
+    async with httpx.AsyncClient(timeout=60) as client:
+        resp = await client.post(
+            MOONSHOT_URL,
+            headers={
+                "Authorization": f"Bearer {MOONSHOT_API_KEY}",
+                "Content-Type":  "application/json",
+                "HTTP-Referer":  "https://faucetdrops.app",   # your site
+                "X-Title":       "FaucetDrops Quiz",
+            },
+            json={
+                "model": MOONSHOT_MODEL,
+                "messages": [
+                    {
+                        "role":    "system",
+                        "content": "You are a quiz generator. Return ONLY valid JSON, no markdown fences.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.7,
+            },
+        )
+        resp.raise_for_status()
+        raw  = resp.json()
+        text = raw["choices"][0]["message"]["content"]
+        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        return json.loads(text)
+
 async def _call_gemini(prompt: str) -> dict:
+    """Call Google Gemini (native API)."""
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await client.post(
             f"{GEMINI_URL}?key={GEMINI_API_KEY}",
@@ -75,6 +114,7 @@ async def _call_gemini(prompt: str) -> dict:
 
 
 async def _call_groq(prompt: str) -> dict:
+    """Call Groq (OpenAI-compatible)."""
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await client.post(
             GROQ_URL,
@@ -128,24 +168,35 @@ Each question object:
 """
     data = None
 
-    if GEMINI_API_KEY:
+    # ── Primary: Kimi K2.6 ────────────────────────────────────────────────────
+    if MOONSHOT_API_KEY:
         try:
-            logger.info("generate_questions: trying Gemini…")
+            logger.info("generate_questions: trying Kimi K2.6 (Moonshot)...")
+            data = await _call_moonshot(prompt)
+            logger.info("generate_questions: Kimi K2.6 succeeded.")
+        except Exception as exc:
+            logger.warning("generate_questions: Kimi failed (%s), falling back to Gemini.", exc)
+
+    # ── Fallback 1: Gemini ────────────────────────────────────────────────────
+    if data is None and GEMINI_API_KEY:
+        try:
+            logger.info("generate_questions: trying Gemini fallback…")
             data = await _call_gemini(prompt)
             logger.info("generate_questions: Gemini succeeded.")
         except Exception as exc:
             logger.warning("generate_questions: Gemini failed (%s), falling back to Groq.", exc)
 
+    # ── Fallback 2: Groq ──────────────────────────────────────────────────────
     if data is None:
         if not GROQ_API_KEY:
-            raise RuntimeError("Gemini unavailable and GROQ_API_KEY not set.")
+            raise RuntimeError("All AI providers unavailable and GROQ_API_KEY not set.")
         try:
             logger.info("generate_questions: trying Groq fallback…")
             data = await _call_groq(prompt)
             logger.info("generate_questions: Groq succeeded.")
         except Exception as exc:
             logger.error("generate_questions: Groq also failed: %s", exc)
-            raise RuntimeError(f"Both Gemini and Groq failed. Last error: {exc}") from exc
+            raise RuntimeError(f"All AI providers failed. Last error: {exc}") from exc
 
     for i, rnd in enumerate(data["rounds"]):
         rnd["timeLimit"] = ROUND_CONFIG[i]["timeLimit"]
@@ -171,16 +222,11 @@ def calc_points(time_taken: float, time_limit: int) -> int:
     return BASE_POINTS + int(SPEED_BONUS * speed_factor)
 
 
-# ─── Zcash settlement (replaces EVM _set_winner_on_chain / _refund_quiz_on_chain)
+# ─── Zcash settlement ─────────────────────────────────────────────────────────
 
 async def _settle_on_zcash(code: str, winner: str | None, challenge: dict) -> None:
     """
     Called after game_over.  Uses zcash_engine to move funds out of escrow.
-
-    challenge must contain:
-      escrow_address   – the t-address that holds both players' stakes
-      stake            – stake per player in ZEC
-      players          – dict of wallet → player info (keys are t-addresses)
     """
     escrow_address   = challenge.get("escrow_address", "")
     stake_per_player = float(challenge.get("stake", 0))
@@ -198,7 +244,6 @@ async def _settle_on_zcash(code: str, winner: str | None, challenge: dict) -> No
             txid = await settle_winner(winner, total_staked, code)
             logger.info("Zcash settlement OK  code=%s  winner=%s  tx=%s", code, winner, txid)
         else:
-            # Tie — refund both
             if len(wallets) < 2:
                 logger.error("_settle_on_zcash: tie but < 2 players  code=%s", code)
                 return
@@ -206,7 +251,6 @@ async def _settle_on_zcash(code: str, winner: str | None, challenge: dict) -> No
             logger.info("Zcash tie refund OK  code=%s  tx1=%s  tx2=%s", code, tx1, tx2)
 
     except Exception as exc:
-        # Log but don't crash — winner is already in DB, can retry manually
         logger.error("_settle_on_zcash FAILED  code=%s  error=%s", code, exc)
 
 
@@ -315,7 +359,6 @@ async def run_game_loop(
 
     await _mark_finished(pool, code, winner)
 
-    # ── Settle funds on Zcash (replaces EVM contract call) ────────────────────
     asyncio.create_task(_settle_on_zcash(code, winner, challenge))
 
     stake = challenge.get("stake", 0)

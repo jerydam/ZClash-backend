@@ -1151,6 +1151,46 @@ async def get_profile_by_username(username: str):
         return {"success": False, "profile": None}
     return {"success": True, "profile": dict(row)}
 
+@app.post("/api/profile/sync")
+async def sync_profile(body: SyncProfileRequest):
+    """
+    Called by wallet-connect-button.tsx on first connect.
+    Creates a stub profile if none exists, returns existing if it does.
+    """
+    wallet   = normalize_address(body.wallet_address)
+    username = body.username.strip() if body.username else f"user_{wallet[-4:]}"
+
+    if not wallet:
+        raise HTTPException(status_code=400, detail="wallet_address required")
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT {_PROFILE_COLS} FROM players WHERE wallet_address=$1", wallet
+        )
+
+        if row and row["username"] and row["username"] != "Dropee":
+            return {"success": True, "profile": dict(row)}
+
+        # Create stub profile
+        row = await conn.fetchrow(
+            f"""INSERT INTO players
+                    (wallet_address, username, avatar_url, email, updated_at)
+                VALUES ($1, $2, $3, $4, now())
+                ON CONFLICT (wallet_address) DO UPDATE
+                    SET username = CASE
+                            WHEN players.username IS NULL OR players.username = 'Dropee'
+                            THEN EXCLUDED.username
+                            ELSE players.username
+                        END,
+                        updated_at = now()
+                RETURNING {_PROFILE_COLS}""",
+            wallet,
+            username,
+            body.avatar_url or "",
+            body.email      or "",
+        )
+
+    return {"success": True, "profile": dict(row)}
 
 @app.post("/api/profile/update")
 async def update_profile(body: UpdateProfileRequest):
