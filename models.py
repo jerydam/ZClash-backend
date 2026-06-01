@@ -1,165 +1,189 @@
+"""
+models.py — zClash Merged (tournament + duel)
+"""
 from __future__ import annotations
-from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, field_validator
 
 
-# ─── Request Bodies ──────────────────────────────────────────────────────────
+# ─── Quiz / Tournament models ─────────────────────────────────────────────────
 
-class CreateChallengeRequest(BaseModel):
-    topic: str
-    creatorAddress: str
-    creatorUsername: str
-    stakeAmount: float          # human-readable (e.g. 5.0 USDC)
-    tokenSymbol: str = "USDC"
-    chainId: int
-    isPublic: bool = True
-    inviteWallet: Optional[str] = None  # if set → private friend invite
-    questionCount: int = 15   
-
-class JoinChallengeRequest(BaseModel):
-    walletAddress: str
-    username: str
-    txHash: str                 # on-chain stake tx the joiner submitted
-
-
-class RematachRequest(BaseModel):
-    requesterWallet: str        # must be one of the two original players
-
-
-class ClaimRequest(BaseModel):
-    code: str
-    walletAddress: str
-
-
-# ─── WebSocket Message Shapes (inbound) ──────────────────────────────────────
-
-class WsReady(BaseModel):
-    type: str = "ready"
-    walletAddress: str
-
-
-class WsChat(BaseModel):
-    type: str = "chat"
-    walletAddress: str
-    username: str
+class QuizOption(BaseModel):
+    id:   str
     text: str
 
 
-class WsSubmitAnswer(BaseModel):
-    type: str = "submit_answer"
+class QuizQuestion(BaseModel):
+    question:  str
+    options:   List[QuizOption]
+    correctId: str
+    timeLimit: int = 30
+
+
+class RewardDistributionRow(BaseModel):
+    rank:   int
+    pct:    float
+    amount: float
+
+
+class RewardConfig(BaseModel):
+    poolAmount:       float = 0
+    tokenSymbol:      str   = "ZEC"
+    tokenDecimals:    int   = 8
+    totalWinners:     int   = 3
+    distributionType: str   = "equal"  # equal | quadratic | custom_tiers
+    distribution:     List[RewardDistributionRow] = []
+    poolZatoshis:     Optional[int] = None
+    fromAddress:      Optional[str] = None
+
+
+class CreateQuizRequest(BaseModel):
+    """Create a tournament-mode quiz (host + N players, pool reward)."""
+    title:           str
+    description:     str
+    questions:       List[QuizQuestion]
+    timePerQuestion: int            = 30
+    maxParticipants: int            = 0
+    startTime:       Optional[str]  = None
+    creatorAddress:  str
+    creatorUsername: str            = ""
+    coverImageUrl:   Optional[str]  = None
+    reward:          Optional[RewardConfig] = None
+
+
+class GenerateQuizRequest(BaseModel):
+    """AI-generate a tournament-mode quiz."""
+    topic:           str
+    numQuestions:    int            = 10
+    difficulty:      str            = "medium"
+    timePerQuestion: int            = 30
+    creatorAddress:  str
+    title:           Optional[str]  = None
+    reward:          Optional[RewardConfig] = None
+    creatorUsername: str            = ""
+    coverImageUrl:   Optional[str]  = None
+    maxParticipants: int            = 0
+    startTime:       Optional[str]  = None
+
+
+class JoinQuizRequest(BaseModel):
     walletAddress: str
-    roundIndex: int
-    questionIndex: int
-    answerId: str               # "A" | "B" | "C" | "D"
-    timeTaken: float            # seconds the player took
+    username:      str
+    avatarUrl:     Optional[str] = None
 
 
-# ─── Response / Payload Shapes ────────────────────────────────────────────────
-
-class PlayerState(BaseModel):
-    username: str
-    points: int = 0
-    ready: bool = False
-    txVerified: bool = False
+class MarkFundedRequest(BaseModel):
+    txHash:          str
+    fromAddress:     str
+    confirmedAmount: float
 
 
-class ChallengePublic(BaseModel):
-    """Shape returned to clients — rounds_data is STRIPPED of correctId."""
-    id: str
-    code: str
-    topic: str
-    creator: str
-    creatorName: str
-    stake: float
-    token: str
-    chainId: int
-    status: str
-    isPublic: bool
-    players: Dict[str, PlayerState]
+class FinalizeWinner(BaseModel):
+    address: str
+    amount:  float
+    rank:    int
+
+    @field_validator("amount")
+    @classmethod
+    def amount_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("amount must be positive ZEC")
+        return v
+
+    @field_validator("rank")
+    @classmethod
+    def rank_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("rank must be ≥ 1")
+        return v
+
+
+class FinalizeRewardsRequest(BaseModel):
+    winners: List[FinalizeWinner]
+
+    @field_validator("winners")
+    @classmethod
+    def validate_winners(cls, v: list) -> list:
+        if not v:
+            raise ValueError("winners list cannot be empty")
+        if len(v) > 10:
+            raise ValueError("Maximum 10 winners")
+        if len({w.rank for w in v}) != len(v):
+            raise ValueError("Duplicate ranks")
+        return v
+
+
+# ─── Duel models ──────────────────────────────────────────────────────────────
+
+class CreateDuelRequest(BaseModel):
+    """Create a 1v1 duel with ZEC escrow stake."""
+    topic:           str
+    creatorAddress:  str
+    creatorUsername: str   = ""
+    stakeAmount:     float = 0.0        # ZEC per player
+    isPublic:        bool  = True
+    inviteWallet:    Optional[str] = None
+    questionCount:   int   = 15         # total questions across 3 rounds
+    coverImageUrl:   Optional[str] = None
+
+    @field_validator("stakeAmount")
+    @classmethod
+    def stake_non_negative(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("stakeAmount must be ≥ 0")
+        return v
+
+
+class JoinDuelRequest(BaseModel):
+    walletAddress: str
+    username:      str
+
 
 class StakeOfferRequest(BaseModel):
     walletAddress: str
-    amount: float   
-    username: Optional[str] = None  
-    
-class LobbyEntry(BaseModel):
-    code: str
-    topic: str
-    stakeAmount: float
-    tokenSymbol: str
-    chainId: int
-    creatorUsername: str
-    creatorWins: int
-    createdAt: str
+    amount:        float
+    username:      Optional[str] = None
 
-class UserProfile(BaseModel):
-    walletAddress: str
-    xAccounts: List[dict] = []
-    completedTasks: List[str] = []
-    droplistStatus: str = "pending" # pending, eligible, completed
-class SyncProfileRequest(BaseModel):
-    wallet_address: str
-    username: str
-    avatar_url: Optional[str] = ""
-    email: Optional[str] = ""
-class ImageUploadResponse(BaseModel):
-    success: bool
-    imageUrl: str
-    message: str
+
+class RematchRequest(BaseModel):
+    requesterWallet: str
+
+
+# ─── Profile models ───────────────────────────────────────────────────────────
+
 class SyncProfileRequest(BaseModel):
     wallet_address: str
     username:       Optional[str] = ""
     avatar_url:     Optional[str] = ""
     email:          Optional[str] = ""
-        
-class NotificationOut(BaseModel):
-    id: str
-    type: str
-    title: str
-    body: str
-    data: Optional[Dict[str, Any]] = None
-    isRead: bool
-    createdAt: str
+
+
 class UpdateProfileRequest(BaseModel):
-    wallet_address: str
-    username:       str
-    avatar_url:     Optional[str] = ""
-    bio:            Optional[str] = ""
-    email:          Optional[str] = ""
-    phone:          Optional[str] = ""
-    # Kept for ProfileSettingsModal schema compat — not used server-side
-    signature:        Optional[str] = ""
-    message:          Optional[str] = ""
-    nonce:            Optional[str] = ""
-    solana_address:   Optional[str] = ""
+    wallet_address:   str
+    username:         str
+    avatar_url:       Optional[str] = ""
+    bio:              Optional[str] = ""
+    email:            Optional[str] = ""
+    phone:            Optional[str] = ""
     twitter_handle:   Optional[str] = ""
     discord_handle:   Optional[str] = ""
     telegram_handle:  Optional[str] = ""
     farcaster_handle: Optional[str] = ""
-    twitter_id:       Optional[str] = ""
-    discord_id:       Optional[str] = ""
-    telegram_user_id: Optional[str] = ""
-    farcaster_id:     Optional[str] = ""
- 
- 
+
+
 class CheckAvailabilityRequest(BaseModel):
-    field:          str    # only "username" is enforced
+    field:          str
     value:          str
     current_wallet: str
 
-class EmployeeCreate(BaseModel):
-    name: str
-    role: str
 
-class Employee(BaseModel):
-    id: str
-    name: str
-    role: str
-    issue_date: str
-    expiry_date: str
-    photo_url: str | None = None
- 
-class VerifyRequest(BaseModel):
-    id: str
-    name: str
-    role: str
+# ─── Notification output ──────────────────────────────────────────────────────
+
+class NotificationOut(BaseModel):
+    id:        str
+    type:      str
+    title:     str
+    body:      str
+    data:      Optional[Dict[str, Any]] = None
+    isRead:    bool
+    createdAt: str
