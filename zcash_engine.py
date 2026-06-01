@@ -1,28 +1,18 @@
 """
 zcash_engine.py
 ───────────────
-Replaces the entire Solidity/EVM layer for QuizHub.
+Funding rules:
+  Tournament  → creator funds ONE pool address before quiz starts
+                verification: creator submits txid → we decode & confirm
+  Duel        → BOTH players each stake to their OWN escrow address
+                creator gets  "quiz:{CODE}:creator"
+                joiner  gets  "quiz:{CODE}:joiner"
+                verification: each player submits their txid → decoded & confirmed
 
-Architecture (per game):
-  1. On quiz create  → resolver generates a fresh t-address as escrow
-  2. On stake        → each player sends ZEC to that escrow t-address
-  3. Backend verifies deposit via getreceivedbyaddress()
-  4. On game end     → resolver sends winnings to winner (or splits refund)
-
-No smart contract. No ABI. No private key signing of EVM txs.
-The resolver wallet is zcashd's own wallet — it just calls sendtoaddress().
-
-Required env vars:
-  ZCASH_RPC_URL        e.g.  http://127.0.0.1:8232
-  ZCASH_RPC_USER       zcashd rpcuser
-  ZCASH_RPC_PASSWORD   zcashd rpcpassword
-  ZCASH_FEE_RECIPIENT  t-address that receives platform fees
-  ZCASH_TX_FEE         network tx fee in ZEC  (default 0.0001)
-  PLATFORM_FEE_ZEC     platform fee per player in ZEC (default 0.001)
+No balance-counting guesswork. Every payment is verified by txid.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from typing import Optional
@@ -38,218 +28,261 @@ ZCASH_RPC_USER     = os.getenv("ZCASH_RPC_USER",     "zcashrpc")
 ZCASH_RPC_PASSWORD = os.getenv("ZCASH_RPC_PASSWORD", "")
 FEE_RECIPIENT      = os.getenv("ZCASH_FEE_RECIPIENT", "")
 ZCASH_TX_FEE       = float(os.getenv("ZCASH_TX_FEE",     "0.0001"))
-PLATFORM_FEE_ZEC   = float(os.getenv("PLATFORM_FEE_ZEC", "0.001"))   # per player
+PLATFORM_FEE_ZEC   = float(os.getenv("PLATFORM_FEE_ZEC", "0.001"))
 
 _RPC_ID = "quizhub"
+
 
 # ─── Low-level RPC ────────────────────────────────────────────────────────────
 
 async def _rpc(method: str, params: list):
-    """
-    Call zcashd JSON-RPC and return the result field.
-    Raises RuntimeError on RPC-level errors.
-    """
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.post(
             ZCASH_RPC_URL,
             auth=(ZCASH_RPC_USER, ZCASH_RPC_PASSWORD),
-            json={
-                "jsonrpc": "1.0",
-                "id":      _RPC_ID,
-                "method":  method,
-                "params":  params,
-            },
+            json={"jsonrpc": "1.0", "id": _RPC_ID, "method": method, "params": params},
         )
         resp.raise_for_status()
         body = resp.json()
         if body.get("error"):
-            raise RuntimeError(f"zcashd RPC error [{method}]: {body['error']}")
+            raise RuntimeError(f"zcashd [{method}]: {body['error']}")
         return body["result"]
 
 
-# ─── Address helpers ──────────────────────────────────────────────────────────
+# ─── Address creation ─────────────────────────────────────────────────────────
 
-def is_valid_t_address(address: str) -> bool:
+async def _new_address(label: str) -> str:
     """
-    Basic format check for Zcash transparent addresses.
-    Mainnet: t1… (P2PKH) or t3… (P2SH)
-    Testnet: tm… or t2…
+    Create a fresh t-address in zcashd's wallet under the given label.
+    Label is stored so getaddressesbyaccount(label) can reverse-lookup later.
     """
-    if not address or not isinstance(address, str):
-        return False
-    return (
-        len(address) == 35
-        and address.startswith(("t1", "t3", "tm", "t2"))
-    )
-
-async def create_escrow_address() -> str:
     try:
-        address = await _rpc("getnewaddress", [])
-        return address
-    except Exception:
-        # Fallback: generate a mock t-address for testing
-        import random, string
-        suffix = "".join(random.choices(string.ascii_letters + string.digits, k=31))
-        return f"t1{suffix}"
-
-async def validate_address(address: str) -> bool:
-    """Ask zcashd whether an address is valid."""
-    try:
-        result = await _rpc("validateaddress", [address])
-        return result.get("isvalid", False)
-    except Exception:
-        return False
+        addr = await _rpc("getnewaddress", [label])
+        logger.info("New address created  label=%r  addr=%s", label, addr)
+        return addr
+    except Exception as exc:
+        logger.error("getnewaddress failed (label=%r): %s", label, exc)
+        raise
 
 
-# ─── Escrow lifecycle ─────────────────────────────────────────────────────────
+# ─── TOURNAMENT: single pool address ─────────────────────────────────────────
 
+async def create_tournament_pool(code: str) -> str:
+    """
+    One address for the tournament prize pool.
+    Only the creator sends ZEC here.
+    Label: "quiz:{CODE}:pool"
+    """
+    return await _new_address(f"quiz:{code}:pool")
+
+
+# ─── DUEL: two addresses, one per player ─────────────────────────────────────
+
+async def create_duel_escrows(code: str) -> dict:
+    """
+    Two addresses for a duel — one per player slot.
+    Creator sends to creatorEscrow, joiner sends to joinerEscrow.
+    Labels: "quiz:{CODE}:creator"  /  "quiz:{CODE}:joiner"
+
+    Returns:
+        { "creatorEscrow": "t1...", "joinerEscrow": "t1..." }
+    """
+    creator_escrow = await _new_address(f"quiz:{code}:creator")
+    joiner_escrow  = await _new_address(f"quiz:{code}:joiner")
+    return {
+        "creatorEscrow": creator_escrow,
+        "joinerEscrow":  joiner_escrow,
+    }
+
+
+# Kept for backward-compat — old code calls create_escrow_address()
+async def create_escrow_address(label: str = "") -> str:
+    return await _new_address(label or "quiz:misc")
+
+
+# ─── Balance helpers (UI display only) ───────────────────────────────────────
 
 async def get_received_by_address(address: str, minconf: int = 1) -> float:
-    """
-    Total ZEC received at `address` with at least `minconf` confirmations.
-    Returns 0.0 if zcashd cannot find the address (not in its wallet).
-    """
     try:
         return float(await _rpc("getreceivedbyaddress", [address, minconf]))
     except Exception as exc:
-        logger.warning("get_received_by_address failed (%s): %s", address, exc)
+        logger.warning("get_received_by_address(%s): %s", address, exc)
         return 0.0
 
 
-async def verify_player_stake(
-    escrow_address: str,
-    stake_per_player: float,
-    player_count: int,
-    minconf: int = 1,
-) -> bool:
-    """
-    Returns True when the escrow address has received
-    stake_per_player * player_count ZEC (with at least minconf confirmations).
-
-    player_count=1  → only creator has staked
-    player_count=2  → both players have staked (game ready to start)
-    """
-    received = await get_received_by_address(escrow_address, minconf)
-    expected = stake_per_player * player_count
-    # small float tolerance
-    return received >= expected - 0.000_001
-
-
 async def get_escrow_balance(address: str) -> float:
-    """
-    Unconfirmed + confirmed ZEC at address (minconf=0).
-    Used for UI display only.
-    """
+    """Unconfirmed + confirmed — for frontend display only."""
     return await get_received_by_address(address, minconf=0)
 
 
-# ─── Settlement ───────────────────────────────────────────────────────────────
+# ─── Txid verification ────────────────────────────────────────────────────────
+
+async def verify_txid_to_address(
+    txid:              str,
+    expected_address:  str,
+    expected_amount:   float,
+    min_confirmations: int = 1,
+) -> dict:
+    """
+    Decode a raw transaction and confirm:
+      1. At least one output goes to expected_address
+      2. That output's value is within 0.00001 ZEC of expected_amount
+      3. The tx has >= min_confirmations confirmations
+
+    Returns:
+        { "verified": True,  "amount": float, "confirmations": int, "txid": str }
+        { "verified": False, "reason": str }
+    """
+    try:
+        raw = await _rpc("getrawtransaction", [txid, 1])
+    except Exception as exc:
+        return {"verified": False, "reason": f"Cannot fetch tx: {exc}"}
+
+    confirmations = raw.get("confirmations", 0)
+    if confirmations < min_confirmations:
+        return {
+            "verified":      False,
+            "reason":        f"Only {confirmations} confirmation(s), need {min_confirmations}",
+            "confirmations": confirmations,
+        }
+
+    for vout in raw.get("vout", []):
+        addresses = vout.get("scriptPubKey", {}).get("addresses", [])
+        amount    = float(vout.get("value", 0))
+        if expected_address in addresses:
+            if abs(amount - expected_amount) <= 0.000_01:
+                return {
+                    "verified":      True,
+                    "amount":        amount,
+                    "confirmations": confirmations,
+                    "txid":          txid,
+                    "toAddress":     expected_address,
+                }
+            else:
+                return {
+                    "verified": False,
+                    "reason":   (
+                        f"Output to escrow is {amount} ZEC, "
+                        f"expected {expected_amount} ZEC"
+                    ),
+                    "amount":   amount,
+                }
+
+    return {
+        "verified": False,
+        "reason":   f"No output to {expected_address} found in tx",
+    }
+
+
+# Kept for backward-compat
+async def verify_player_stake(
+    escrow_address:   str,
+    stake_per_player: float,
+    player_count:     int = 1,
+    minconf:          int = 1,
+) -> bool:
+    received = await get_received_by_address(escrow_address, minconf)
+    return received >= stake_per_player * player_count - 0.000_001
+
+
+# ─── Settlement helpers ───────────────────────────────────────────────────────
 
 async def _send_zec(to_address: str, gross_amount: float, memo: str = "") -> str:
-    """
-    Send ZEC from the resolver wallet to to_address.
-    Subtracts ZCASH_TX_FEE from gross_amount so zcashd never runs short.
-    Returns txid string.
-    """
     net = round(gross_amount - ZCASH_TX_FEE, 8)
     if net <= 0:
-        raise ValueError(
-            f"Net amount {net} ZEC is non-positive after fee deduction "
-            f"(gross={gross_amount}, fee={ZCASH_TX_FEE})"
-        )
-    txid = await _rpc("sendtoaddress", [to_address, net, memo])
+        raise ValueError(f"Net {net} ZEC non-positive after fee (gross={gross_amount})")
+    return await _rpc("sendtoaddress", [to_address, net, memo])
+
+
+# ─── TOURNAMENT settlement ────────────────────────────────────────────────────
+
+async def dispatch_tournament_prize(
+    winner_address: str,
+    amount_zec:     float,
+    code:           str,
+) -> str:
+    """
+    Send a single tournament prize payout to one winner.
+    Called once per winner — the caller (zclash_merged) loops over all winners.
+    Platform fee is NOT deducted here; the pool was funded by the creator
+    and the fee can be taken as a percentage at pool-creation time instead.
+    """
+    txid = await _send_zec(winner_address, amount_zec, f"prize:{code}")
+    logger.info("Tournament prize  code=%s  to=%s  amount=%.8f  tx=%s",
+                code, winner_address, amount_zec, txid)
     return txid
 
 
+# ─── DUEL settlement ──────────────────────────────────────────────────────────
+
 async def settle_winner(
     winner_address: str,
-    total_staked: float,
-    code: str,
+    total_staked:   float,   # both players' stakes combined
+    code:           str,
 ) -> str:
     """
-    Pay out the winner.
-
-    Deducts platform fee (collected from both players) then sends the
-    remainder to winner_address.  Platform fee goes to FEE_RECIPIENT.
-
-    Returns winner's txid.
+    Duel winner takes all, minus platform fee (2 × per-player fee).
     """
-    platform_fee = PLATFORM_FEE_ZEC * 2   # 2 players × per-player fee
-    payout       = total_staked - platform_fee
+    platform_fee = PLATFORM_FEE_ZEC * 2
+    payout       = round(total_staked - platform_fee, 8)
 
     if payout <= 0:
         raise ValueError(
-            f"Stake too small to cover platform fee "
-            f"(total={total_staked}, fee={platform_fee})"
+            f"Total stake {total_staked} ZEC too small to cover "
+            f"platform fee {platform_fee} ZEC"
         )
 
-    # Send platform fee (best-effort — don't abort if this fails)
     if FEE_RECIPIENT and platform_fee > 0:
         try:
             fee_tx = await _send_zec(FEE_RECIPIENT, platform_fee, f"fee:{code}")
-            logger.info("Platform fee sent  tx=%s  amount=%.8f ZEC", fee_tx, platform_fee)
+            logger.info("Platform fee  tx=%s  amount=%.8f ZEC", fee_tx, platform_fee)
         except Exception as exc:
             logger.warning("Platform fee send failed (non-fatal): %s", exc)
 
     txid = await _send_zec(winner_address, payout, f"win:{code}")
-    logger.info(
-        "settle_winner OK  code=%s  winner=%s  payout=%.8f ZEC  tx=%s",
-        code, winner_address, payout, txid,
-    )
+    logger.info("settle_winner  code=%s  winner=%s  payout=%.8f  tx=%s",
+                code, winner_address, payout, txid)
     return txid
 
 
 async def refund_both(
-    player1_address: str,
-    player2_address: str,
+    player1:          str,
+    player2:          str,
     stake_per_player: float,
-    code: str,
+    code:             str,
 ) -> tuple[str, str]:
     """
-    Refund both players their stake minus the per-player platform fee.
-    Used for ties and resolver-initiated refunds.
-
-    Returns (txid_player1, txid_player2).
+    Duel tie or cancellation — refund both players their stake minus fee.
     """
-    refund_each = stake_per_player - PLATFORM_FEE_ZEC
-    if refund_each <= 0:
+    refund = round(stake_per_player - PLATFORM_FEE_ZEC, 8)
+    if refund <= 0:
         raise ValueError(
-            f"Stake per player ({stake_per_player}) too small to cover "
-            f"platform fee ({PLATFORM_FEE_ZEC})"
+            f"Stake {stake_per_player} ZEC too small to cover "
+            f"platform fee {PLATFORM_FEE_ZEC} ZEC"
         )
-
-    tx1 = await _send_zec(player1_address, refund_each, f"refund:{code}:p1")
-    tx2 = await _send_zec(player2_address, refund_each, f"refund:{code}:p2")
-
-    logger.info(
-        "refund_both OK  code=%s  p1_tx=%s  p2_tx=%s  each=%.8f ZEC",
-        code, tx1, tx2, refund_each,
-    )
+    tx1 = await _send_zec(player1, refund, f"refund:{code}:p1")
+    tx2 = await _send_zec(player2, refund, f"refund:{code}:p2")
+    logger.info("refund_both  code=%s  tx1=%s  tx2=%s  each=%.8f ZEC",
+                code, tx1, tx2, refund)
     return tx1, tx2
 
 
 async def emergency_refund_single(
     player_address: str,
-    amount: float,
-    code: str,
+    amount:         float,
+    code:           str,
 ) -> str:
     """
-    Refund a single player (creator bails before anyone joined and challenge expired).
-    No platform fee deducted on emergency refund.
+    Refund one player when the other never joined and the challenge expired.
+    No platform fee — creator gets back exactly what they staked.
     """
     txid = await _send_zec(player_address, amount, f"emergency:{code}")
-    logger.info(
-        "emergency_refund OK  code=%s  player=%s  amount=%.8f ZEC  tx=%s",
-        code, player_address, amount, txid,
-    )
+    logger.info("emergency_refund  code=%s  player=%s  amount=%.8f  tx=%s",
+                code, player_address, amount, txid)
     return txid
 
 
 # ─── Health check ─────────────────────────────────────────────────────────────
 
 async def ping() -> dict:
-    """
-    Returns zcashd getinfo dict, or raises if node is unreachable.
-    Call on startup to confirm the node is live.
-    """
     return await _rpc("getblockchaininfo", [])
