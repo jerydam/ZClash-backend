@@ -252,16 +252,19 @@ async def get_zec_usd_price() -> float:
             resp = await client.get(
                 "https://api.coingecko.com/api/v3/simple/price",
                 params={"ids": "zcash", "vs_currencies": "usd"},
+                headers={"User-Agent": "zclash/1.0"},  # ← add this
             )
+            if resp.status_code == 429:
+                logger.warning("CoinGecko rate limited — using cached or fallback")
+                return _zec_price_cache["price"] or 30.0
             resp.raise_for_status()
             price = float(resp.json()["zcash"]["usd"])
             _zec_price_cache["price"]      = price
             _zec_price_cache["fetched_at"] = now
             return price
     except Exception as exc:
-        logger.warning("ZEC price fetch failed: %s — using cached or fallback", exc)
+        logger.warning("ZEC price fetch failed: %s", exc)
         return _zec_price_cache["price"] or 30.0
-
 
 def usd_to_zec(usd: float, zec_price: float) -> float:
     return round(usd / zec_price, 8)
