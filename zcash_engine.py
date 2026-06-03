@@ -114,7 +114,17 @@ async def get_escrow_balance(address: str) -> float:
     """Unconfirmed + confirmed — for frontend display only."""
     return await get_received_by_address(address, minconf=0)
 
-
+async def sweep_platform_fee(amount: float, memo: str = "") -> Optional[str]:
+    """Send platform fee to FEE_RECIPIENT immediately on deposit."""
+    if not FEE_RECIPIENT or amount <= 0:
+        return None
+    try:
+        txid = await _send_zec(FEE_RECIPIENT, amount, memo)
+        logger.info("Platform fee swept  to=%s  amount=%.8f  tx=%s", FEE_RECIPIENT, amount, txid)
+        return txid
+    except Exception as exc:
+        logger.warning("Platform fee sweep failed (non-fatal): %s", exc)
+        return None
 # ─── Txid verification ────────────────────────────────────────────────────────
 
 async def verify_txid_to_address(
@@ -122,17 +132,9 @@ async def verify_txid_to_address(
     expected_address:  str,
     expected_amount:   float,
     min_confirmations: int = 1,
+    sweep_fee:         float = 0.0,   # ← add this
+    sweep_memo:        str  = "",
 ) -> dict:
-    """
-    Decode a raw transaction and confirm:
-      1. At least one output goes to expected_address
-      2. That output's value is within 0.00001 ZEC of expected_amount
-      3. The tx has >= min_confirmations confirmations
-
-    Returns:
-        { "verified": True,  "amount": float, "confirmations": int, "txid": str }
-        { "verified": False, "reason": str }
-    """
     try:
         raw = await _rpc("getrawtransaction", [txid, 1])
     except Exception as exc:
@@ -151,20 +153,23 @@ async def verify_txid_to_address(
         amount    = float(vout.get("value", 0))
         if expected_address in addresses:
             if abs(amount - expected_amount) <= 0.000_01:
+                # ── Sweep fee immediately on confirmed deposit ────────────
+                fee_txid = None
+                if sweep_fee > 0:
+                    fee_txid = await sweep_platform_fee(sweep_fee, sweep_memo)
+                # ─────────────────────────────────────────────────────────
                 return {
                     "verified":      True,
                     "amount":        amount,
                     "confirmations": confirmations,
                     "txid":          txid,
                     "toAddress":     expected_address,
+                    "feeTxid":       fee_txid,
                 }
             else:
                 return {
                     "verified": False,
-                    "reason":   (
-                        f"Output to escrow is {amount} ZEC, "
-                        f"expected {expected_amount} ZEC"
-                    ),
+                    "reason":   f"Output to escrow is {amount} ZEC, expected {expected_amount} ZEC",
                     "amount":   amount,
                 }
 
@@ -172,7 +177,6 @@ async def verify_txid_to_address(
         "verified": False,
         "reason":   f"No output to {expected_address} found in tx",
     }
-
 
 # Kept for backward-compat
 async def verify_player_stake(
@@ -215,57 +219,26 @@ async def dispatch_tournament_prize(
 
 # ─── DUEL settlement ──────────────────────────────────────────────────────────
 
-async def settle_winner(
-    winner_address: str,
-    total_staked:   float,   # both players' stakes combined
-    code:           str,
-) -> str:
-    """
-    Duel winner takes all, minus platform fee (2 × per-player fee).
-    """
-    platform_fee = PLATFORM_FEE_ZEC * 2
-    payout       = round(total_staked - platform_fee, 8)
-
+async def settle_winner(winner_address: str, total_staked: float, code: str) -> str:
+    # Fee already swept at deposit — just pay winner minus network cost
+    payout = round(total_staked - ZCASH_TX_FEE, 8)
     if payout <= 0:
-        raise ValueError(
-            f"Total stake {total_staked} ZEC too small to cover "
-            f"platform fee {platform_fee} ZEC"
-        )
-
-    if FEE_RECIPIENT and platform_fee > 0:
-        try:
-            fee_tx = await _send_zec(FEE_RECIPIENT, platform_fee, f"fee:{code}")
-            logger.info("Platform fee  tx=%s  amount=%.8f ZEC", fee_tx, platform_fee)
-        except Exception as exc:
-            logger.warning("Platform fee send failed (non-fatal): %s", exc)
-
+        raise ValueError(f"Total stake {total_staked} ZEC too small to cover network fee")
     txid = await _send_zec(winner_address, payout, f"win:{code}")
     logger.info("settle_winner  code=%s  winner=%s  payout=%.8f  tx=%s",
                 code, winner_address, payout, txid)
     return txid
 
 
-async def refund_both(
-    player1:          str,
-    player2:          str,
-    stake_per_player: float,
-    code:             str,
-) -> tuple[str, str]:
-    """
-    Duel tie or cancellation — refund both players their stake minus fee.
-    """
-    refund = round(stake_per_player - PLATFORM_FEE_ZEC, 8)
+async def refund_both(player1: str, player2: str, stake_per_player: float, code: str) -> tuple[str, str]:
+    # Fee already swept at deposit — refund full stake minus network cost only
+    refund = round(stake_per_player - ZCASH_TX_FEE, 8)
     if refund <= 0:
-        raise ValueError(
-            f"Stake {stake_per_player} ZEC too small to cover "
-            f"platform fee {PLATFORM_FEE_ZEC} ZEC"
-        )
+        raise ValueError(f"Stake {stake_per_player} ZEC too small to cover network fee")
     tx1 = await _send_zec(player1, refund, f"refund:{code}:p1")
     tx2 = await _send_zec(player2, refund, f"refund:{code}:p2")
-    logger.info("refund_both  code=%s  tx1=%s  tx2=%s  each=%.8f ZEC",
-                code, tx1, tx2, refund)
+    logger.info("refund_both  code=%s  tx1=%s  tx2=%s  each=%.8f ZEC", code, tx1, tx2, refund)
     return tx1, tx2
-
 
 async def emergency_refund_single(
     player_address: str,
