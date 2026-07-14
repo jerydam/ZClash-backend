@@ -1570,6 +1570,17 @@ async def sync_profile(body: SyncProfileRequest):
         """, wallet, username, body.avatar_url or "", body.email or "")
     return {"success": True, "profile": dict(row)}
 
+@app.get("/api/profile/user/{username}")
+async def get_profile_by_username(username: str):
+    username = username.strip()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT {_PROFILE_COLS} FROM players WHERE LOWER(username)=LOWER($1)",
+            username,
+        )
+    if not row:
+        return {"success": False, "profile": None}
+    return {"success": True, "profile": dict(row)}
 
 @app.post("/api/profile/update")
 async def update_profile(body: UpdateProfileRequest):
