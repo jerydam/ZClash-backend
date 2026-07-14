@@ -10,6 +10,9 @@ Funding rules:
                 verification: each player submits their txid → decoded & confirmed
 
 No balance-counting guesswork. Every payment is verified by txid.
+
+Auth: Tatum gateway uses x-api-key header (not HTTP Basic Auth).
+      Set TATUM_API_KEY in your environment.
 """
 from __future__ import annotations
 
@@ -23,12 +26,11 @@ logger = logging.getLogger(__name__)
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
-ZCASH_RPC_URL      = os.getenv("ZCASH_RPC_URL",      "http://127.0.0.1:8232")
-ZCASH_RPC_USER     = os.getenv("ZCASH_RPC_USER",     "zcashrpc")
-ZCASH_RPC_PASSWORD = os.getenv("ZCASH_RPC_PASSWORD", "")
-FEE_RECIPIENT      = os.getenv("ZCASH_FEE_RECIPIENT", "")
-ZCASH_TX_FEE       = float(os.getenv("ZCASH_TX_FEE",     "0.0001"))
-PLATFORM_FEE_ZEC   = float(os.getenv("PLATFORM_FEE_ZEC", "0.001"))
+ZCASH_RPC_URL    = os.getenv("ZCASH_RPC_URL",      "https://zcash-mainnet.gateway.tatum.io")
+TATUM_API_KEY    = os.getenv("TATUM_API_KEY",      "")
+FEE_RECIPIENT    = os.getenv("ZCASH_FEE_RECIPIENT", "")
+ZCASH_TX_FEE     = float(os.getenv("ZCASH_TX_FEE",     "0.0001"))
+PLATFORM_FEE_ZEC = float(os.getenv("PLATFORM_FEE_ZEC", "0.001"))
 
 _RPC_ID = "quizhub"
 
@@ -36,10 +38,18 @@ _RPC_ID = "quizhub"
 # ─── Low-level RPC ────────────────────────────────────────────────────────────
 
 async def _rpc(method: str, params: list):
+    """
+    Send a JSON-RPC request to the Zcash node via Tatum gateway.
+    Tatum requires the API key in the x-api-key header — basic auth is rejected.
+    """
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key":    TATUM_API_KEY,
+    }
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.post(
             ZCASH_RPC_URL,
-            auth=(ZCASH_RPC_USER, ZCASH_RPC_PASSWORD),
+            headers=headers,
             json={"jsonrpc": "1.0", "id": _RPC_ID, "method": method, "params": params},
         )
         resp.raise_for_status()
@@ -114,6 +124,7 @@ async def get_escrow_balance(address: str) -> float:
     """Unconfirmed + confirmed — for frontend display only."""
     return await get_received_by_address(address, minconf=0)
 
+
 async def sweep_platform_fee(amount: float, memo: str = "") -> Optional[str]:
     """Send platform fee to FEE_RECIPIENT immediately on deposit."""
     if not FEE_RECIPIENT or amount <= 0:
@@ -125,6 +136,8 @@ async def sweep_platform_fee(amount: float, memo: str = "") -> Optional[str]:
     except Exception as exc:
         logger.warning("Platform fee sweep failed (non-fatal): %s", exc)
         return None
+
+
 # ─── Txid verification ────────────────────────────────────────────────────────
 
 async def verify_txid_to_address(
@@ -132,7 +145,7 @@ async def verify_txid_to_address(
     expected_address:  str,
     expected_amount:   float,
     min_confirmations: int = 1,
-    sweep_fee:         float = 0.0,   # ← add this
+    sweep_fee:         float = 0.0,
     sweep_memo:        str  = "",
 ) -> dict:
     try:
@@ -153,11 +166,10 @@ async def verify_txid_to_address(
         amount    = float(vout.get("value", 0))
         if expected_address in addresses:
             if abs(amount - expected_amount) <= 0.000_01:
-                # ── Sweep fee immediately on confirmed deposit ────────────
+                # Sweep fee immediately on confirmed deposit
                 fee_txid = None
                 if sweep_fee > 0:
                     fee_txid = await sweep_platform_fee(sweep_fee, sweep_memo)
-                # ─────────────────────────────────────────────────────────
                 return {
                     "verified":      True,
                     "amount":        amount,
@@ -178,9 +190,11 @@ async def verify_txid_to_address(
         "reason":   f"No output to {expected_address} found in tx",
     }
 
+
 # ─── Wallet ownership verification ────────────────────────────────────────────
 
 DUST_THRESHOLD_ZEC = 0.00001
+
 
 async def create_verification_address(wallet: str) -> str:
     """
@@ -308,7 +322,10 @@ async def dispatch_tournament_prize(
 # ─── DUEL settlement ──────────────────────────────────────────────────────────
 
 async def settle_winner(winner_address: str, total_staked: float, code: str) -> str:
-    # Fee already swept at deposit — just pay winner minus network cost
+    """
+    Pay the duel winner their prize.
+    Platform fee was already swept at deposit time — just send stake × 2 minus network fee.
+    """
     payout = round(total_staked - ZCASH_TX_FEE, 8)
     if payout <= 0:
         raise ValueError(f"Total stake {total_staked} ZEC too small to cover network fee")
@@ -318,8 +335,16 @@ async def settle_winner(winner_address: str, total_staked: float, code: str) -> 
     return txid
 
 
-async def refund_both(player1: str, player2: str, stake_per_player: float, code: str) -> tuple[str, str]:
-    # Fee already swept at deposit — refund full stake minus network cost only
+async def refund_both(
+    player1: str,
+    player2: str,
+    stake_per_player: float,
+    code: str,
+) -> tuple[str, str]:
+    """
+    Refund both players on a tie.
+    Platform fee was already swept at deposit time — refund full stake minus network fee only.
+    """
     refund = round(stake_per_player - ZCASH_TX_FEE, 8)
     if refund <= 0:
         raise ValueError(f"Stake {stake_per_player} ZEC too small to cover network fee")
@@ -328,6 +353,7 @@ async def refund_both(player1: str, player2: str, stake_per_player: float, code:
     logger.info("refund_both  code=%s  tx1=%s  tx2=%s  each=%.8f ZEC", code, tx1, tx2, refund)
     return tx1, tx2
 
+
 async def emergency_refund_single(
     player_address: str,
     amount:         float,
@@ -335,7 +361,7 @@ async def emergency_refund_single(
 ) -> str:
     """
     Refund one player when the other never joined and the challenge expired.
-    No platform fee — creator gets back exactly what they staked.
+    No platform fee — creator gets back exactly what they staked minus network fee.
     """
     txid = await _send_zec(player_address, amount, f"emergency:{code}")
     logger.info("emergency_refund  code=%s  player=%s  amount=%.8f  tx=%s",
