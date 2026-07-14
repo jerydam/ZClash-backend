@@ -73,9 +73,11 @@ class JoinQuizRequest(BaseModel):
 
 
 class MarkFundedRequest(BaseModel):
+    """Only txHash is required — the backend decodes the tx and verifies the
+    amount itself (never trust a client-supplied confirmedAmount)."""
     txHash:          str
-    fromAddress:     str
-    confirmedAmount: float
+    fromAddress:     Optional[str]   = ""
+    confirmedAmount: Optional[float] = None
 
 
 class FinalizeWinner(BaseModel):

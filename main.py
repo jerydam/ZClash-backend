@@ -115,6 +115,7 @@ from models import (
 from notifications import NotificationService
 from zcash_engine import (
     ZCASH_TX_FEE,
+    configure as zcash_configure,
     create_escrow_address,
     create_duel_escrows,
     create_tournament_pool,
@@ -135,7 +136,7 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 _zec_price_cache: dict = {"price": None, "fetched_at": 0.0}
-_ZEC_PRICE_TTL = 30
+_ZEC_PRICE_TTL = 300   # CoinGecko free tier rate-limits aggressively
 # ─── Env / config ─────────────────────────────────────────────────────────────
 
 DATABASE_URL           = os.getenv("DATABASE_URL", "")
@@ -296,7 +297,7 @@ def leaderboard_snapshot(code: str) -> List[dict]:
     quiz       = quizzes.get(code, {})
     players    = state.get("players", {})
     prev_ranks = state.get("prev_ranks", {})
-    creator    = quiz.get("creatorAddress", "").lower()
+    creator    = quiz.get("creatorAddress", "")
 
     entries = sorted(
         [
@@ -310,7 +311,7 @@ def leaderboard_snapshot(code: str) -> List[dict]:
                 "answeredCorrectly": p.get("answeredCorrectly", False),
             }
             for addr, p in players.items()
-            if addr.lower() != creator
+            if addr != creator
         ],
         key=lambda x: x["points"],
         reverse=True,
@@ -443,7 +444,7 @@ async def _call_gemini(prompt: str) -> dict:
     async with httpx.AsyncClient(timeout=60) as client:
         resp = await client.post(
             GEMINI_URL,
-            params={"key": GEMINI_API_KEY},
+            headers={"x-goog-api-key": GEMINI_API_KEY},  # header, not query — keys in URLs leak into logs
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -491,35 +492,39 @@ async def _call_groq(prompt: str) -> dict:
 
 # ─── Step 5: Replace _ai_generate ─────────────────────────────────────────────
 
+_AI_PROVIDERS = {
+    "moonshot": (lambda: MOONSHOT_API_KEY, _call_moonshot),
+    "gemini":   (lambda: GEMINI_API_KEY,   _call_gemini),
+    "groq":     (lambda: GROQ_API_KEY,     _call_groq),
+}
+# Gemini first by default — the OpenRouter (Moonshot) account is returning
+# 402 Payment Required, so trying it first just wastes a round-trip per quiz.
+# Restore with AI_PROVIDER_ORDER=moonshot,gemini,groq once it has credits.
+_AI_ORDER = [
+    p.strip() for p in
+    os.getenv("AI_PROVIDER_ORDER", "gemini,groq,moonshot").split(",")
+    if p.strip() in _AI_PROVIDERS
+]
+
+
 async def _ai_generate(prompt: str) -> dict:
-    """Try Moonshot → Gemini → Groq with fallback chain."""
+    """Try providers in AI_PROVIDER_ORDER, falling through on any error."""
     last_error = None
-
-    if MOONSHOT_API_KEY:
+    for name in _AI_ORDER:
+        has_key, call = _AI_PROVIDERS[name]
+        if not has_key():
+            continue
         try:
-            return await _call_moonshot(prompt)
+            return await call(prompt)
         except Exception as exc:
             last_error = exc
-            logger.warning("Moonshot failed (%s), trying Gemini...", exc)
+            logger.warning("%s failed (%s), trying next provider...", name, exc)
 
-    if GEMINI_API_KEY:
-        try:
-            return await _call_gemini(prompt)
-        except Exception as exc:
-            last_error = exc
-            logger.warning("Gemini failed (%s), trying Groq...", exc)
-
-    if GROQ_API_KEY:
-        try:
-            return await _call_groq(prompt)
-        except Exception as exc:
-            last_error = exc
-            logger.error("Groq also failed: %s", exc)
-            raise HTTPException(
-                status_code=502,
-                detail=f"All AI providers failed. Last error: {exc}",
-            )
-
+    if last_error is not None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"All AI providers failed. Last error: {last_error}",
+        )
     raise HTTPException(status_code=502, detail="No AI provider configured.")
 
 async def generate_tournament_questions(body: GenerateQuizRequest) -> dict:
@@ -888,7 +893,7 @@ async def _db_save_progress(quiz_id: str, current_q: int, players: dict):
                 await conn.execute("""
                     UPDATE zclash_quiz_participants SET points=$1, streak=$2
                     WHERE quiz_id=$3 AND wallet_address=$4
-                """, p.get("points", 0), p.get("streak", 0), quiz_id, addr.lower())
+                """, p.get("points", 0), p.get("streak", 0), quiz_id, addr)
 
 
 async def _db_finalize_tournament(quiz_id: str, final_lb: list):
@@ -956,14 +961,14 @@ async def dispatch_tournament_rewards(code: str, final_lb: List[dict]):
         return
 
     await asyncio.sleep(2)
-    creator_addr  = quiz.get("creatorAddress", "").lower()
+    creator_addr  = quiz.get("creatorAddress", "")
     pool_amount   = float(reward_cfg["poolAmount"])
     dist_type     = reward_cfg.get("distributionType", "equal")
     distribution  = reward_cfg.get("distribution", [])
     total_winners = int(reward_cfg.get("totalWinners", 1))
     quiz_db_id    = quiz.get("db_id")
 
-    valid = [e for e in final_lb if e["walletAddress"].lower() != creator_addr]
+    valid = [e for e in final_lb if e["walletAddress"] != creator_addr]
     if not valid:
         return
 
@@ -1005,7 +1010,7 @@ async def dispatch_tournament_rewards(code: str, final_lb: List[dict]):
         if quiz_db_id:
             async with pool.acquire() as conn:
                 for w in winners:
-                    p_entry  = next((p for p in valid if p["walletAddress"].lower() == w.address.lower()), None)
+                    p_entry  = next((p for p in valid if p["walletAddress"] == w.address), None)
                     username = p_entry.get("username", "") if p_entry else ""
                     points   = p_entry.get("points", 0)   if p_entry else 0
                     await conn.execute("""
@@ -1017,7 +1022,7 @@ async def dispatch_tournament_rewards(code: str, final_lb: List[dict]):
                                 status=CASE WHEN zclash_quiz_reward_payouts.status='claimed'
                                             THEN 'claimed' ELSE 'sent' END,
                                 tx_hash=EXCLUDED.tx_hash
-                    """, quiz_db_id, w.address.lower(), username, w.rank, points, w.amount, txid)
+                    """, quiz_db_id, w.address, username, w.rank, points, w.amount, txid)
             await _mark_quiz_distributed(quiz_db_id)
 
         await broadcast(code, {
@@ -1075,7 +1080,7 @@ async def run_tournament_loop(code: str, start_from: int = 0):
     state      = game_state[code]
     questions  = quiz["questions"]
     quiz_db_id = quiz.get("db_id")
-    creator    = quiz.get("creatorAddress", "").lower()
+    creator    = quiz.get("creatorAddress", "")
 
     state["status"]      = "active"
     quiz["status"]       = "active"
@@ -1107,7 +1112,7 @@ async def run_tournament_loop(code: str, start_from: int = 0):
 
         correct_id = question["correctId"]
         for addr, ans in state["answers"].get(q_idx, {}).items():
-            if addr.lower() == creator:
+            if addr == creator:
                 continue
             is_correct = ans["answerId"] == correct_id
             pts        = calc_tournament_points(question.get("timeLimit", quiz["timePerQuestion"]),
@@ -1139,7 +1144,7 @@ async def run_tournament_loop(code: str, start_from: int = 0):
 
         if quiz_db_id:
             asyncio.create_task(_db_save_progress(quiz_db_id, q_idx + 1, {
-                addr: p for addr, p in state["players"].items() if addr.lower() != creator
+                addr: p for addr, p in state["players"].items() if addr != creator
             }))
 
         if not is_last:
@@ -1438,6 +1443,7 @@ async def lifespan(app: FastAPI):
     logger.info("DB pool ready")
 
     notif = NotificationService(pool, notify_conn)
+    zcash_configure(pool)   # zcash_engine local-signing mode needs DB access
 
     try:
         info = await zcash_ping()
@@ -1928,7 +1934,7 @@ async def get_user_quizzes(wallet_address: str):
             WHERE LOWER(q.creator_address)=$1
             GROUP BY q.id, r.pool_amount, r.total_winners
             ORDER BY q.created_at DESC
-        """, wallet_address.lower())
+        """, wallet_address)
     result = []
     for row in rows:
         code = row["code"].upper()
@@ -1999,29 +2005,6 @@ async def generate_quiz_ai(body: GenerateQuizRequest):
     return {"success": True, "code": code, "quiz": quiz}
 
 
-@quiz_router.post("/{code}/mark-funded")
-async def mark_funded(code: str, body: MarkFundedRequest):
-    code = code.upper()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT id FROM zclash_quizzes WHERE code=$1", code)
-        if not row:
-            raise HTTPException(status_code=404, detail="Quiz not found")
-        await conn.execute("""
-            UPDATE zclash_quizzes
-            SET reward_is_funded=true, reward_fund_tx_hash=$1, reward_funded_at=NOW()
-            WHERE id=$2
-        """, body.txHash, row["id"])
-        await conn.execute("""
-            UPDATE zclash_quiz_rewards SET reward_is_funded=true, from_address=$1, funded_at=NOW()
-            WHERE quiz_id=$2
-        """, body.fromAddress, row["id"])
-    if code in quizzes and quizzes[code].get("reward"):
-        quizzes[code]["reward"]["isFunded"]    = True
-        quizzes[code]["reward"]["fromAddress"] = body.fromAddress
-    await broadcast(code, {"type": "reward_funded", "isFunded": True, "txHash": body.txHash})
-    return {"success": True}
-
-
 @quiz_router.post("/{code}/join")
 async def join_quiz(code: str, body: JoinQuizRequest):
     code = code.upper()
@@ -2035,8 +2018,8 @@ async def join_quiz(code: str, body: JoinQuizRequest):
     if state.get("status") == "finished":
         return {"success": False, "finished": True}
 
-    creator = quiz.get("creatorAddress", "").lower()
-    if body.walletAddress.lower() == creator:
+    creator = quiz.get("creatorAddress", "")
+    if body.walletAddress == creator:
         return {"success": True, "isCreator": True, "status": state["status"]}
 
     max_p = quiz.get("maxParticipants", 0)
@@ -2058,7 +2041,7 @@ async def join_quiz(code: str, body: JoinQuizRequest):
     player_list = [
         {"walletAddress": a, "username": p["username"], "avatarUrl": p.get("avatarUrl"),
          "points": p.get("points", 0), "isReady": p.get("isReady", False)}
-        for a, p in state["players"].items() if a.lower() != creator
+        for a, p in state["players"].items() if a != creator
     ]
     asyncio.create_task(broadcast(code, {"type": "player_list", "players": player_list}))
     return {"success": True, "status": state["status"]}
@@ -2108,7 +2091,7 @@ async def get_results(code: str):
         for i, p in enumerate(participants)
     ]
     payout_map = {
-        w["wallet_address"].lower(): {
+        w["wallet_address"]: {
             "amount": float(w["amount_zec"] or 0), "tokenSymbol": "ZEC",
             "status": w["status"] or "pending", "txHash": w["tx_hash"], "rank": w["rank"],
         }
@@ -2157,7 +2140,7 @@ async def delete_quiz(code: str, walletAddress: str):
         if not row:
             quizzes.pop(code, None); game_state.pop(code, None)
             raise HTTPException(status_code=404, detail="Quiz not found")
-        if row["creator_address"].lower() != walletAddress.lower():
+        if row["creator_address"] != walletAddress:
             raise HTTPException(status_code=403, detail="Only creator can delete")
         if row["status"] == "active":
             raise HTTPException(status_code=400, detail="Cannot delete a live quiz")
@@ -2824,14 +2807,14 @@ async def dispatch_tournament_rewards(code: str, final_lb: list):
 
     await asyncio.sleep(2)
 
-    creator_addr  = quiz.get("creatorAddress", "").lower()
+    creator_addr  = quiz.get("creatorAddress", "")
     pool_amount   = float(reward_cfg["poolAmount"])   # the pure prize pool (excl. platform fee)
     dist_type     = reward_cfg.get("distributionType", "equal")
     distribution  = reward_cfg.get("distribution", [])
     total_winners = int(reward_cfg.get("totalWinners", 1))
     quiz_db_id    = quiz.get("db_id")
 
-    valid = [e for e in final_lb if e["walletAddress"].lower() != creator_addr]
+    valid = [e for e in final_lb if e["walletAddress"] != creator_addr]
     if not valid:
         return
 
@@ -2883,7 +2866,7 @@ async def dispatch_tournament_rewards(code: str, final_lb: list):
     if quiz_db_id:
         async with pool.acquire() as conn:
             for entry in sent:
-                p_data   = next((e for e in valid if e["walletAddress"].lower() == entry["address"].lower()), None)
+                p_data   = next((e for e in valid if e["walletAddress"] == entry["address"]), None)
                 username = p_data.get("username", "") if p_data else ""
                 points   = p_data.get("points", 0)   if p_data else 0
                 await conn.execute("""
@@ -2897,7 +2880,7 @@ async def dispatch_tournament_rewards(code: str, final_lb: list):
                             status=EXCLUDED.status,
                             tx_hash=EXCLUDED.tx_hash
                 """, quiz_db_id,
-                     entry["address"].lower(), username,
+                     entry["address"], username,
                      entry["rank"], points,
                      entry["amount"], entry["status"], entry["txid"])
         await _mark_quiz_distributed(quiz_db_id)
@@ -2924,90 +2907,8 @@ async def get_prices():
             "tournamentFeePct":   0.05,
         },
     }
-# ════════════════════════════════════════════════════════════════════════════
-# TOURNAMENT MARK-FUNDED  —  verify creator sent pool_amount × 1.05
-# ════════════════════════════════════════════════════════════════════════════
-
-@quiz_router.post("/{code}/mark-funded")
-async def mark_funded(code: str, body: MarkFundedRequest):
-    """
-    Creator calls this after sending ZEC to the tournament pool address.
-
-    Expected deposit = pool_amount × 1.05  (pool + 5% platform fee).
-    We verify the txid confirms this amount went to the pool address.
-    """
-    code = code.upper()
-
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT id, escrow_address FROM zclash_quizzes WHERE code=$1", code
-        )
-    if not row:
-        raise HTTPException(status_code=404, detail="Quiz not found")
-
-    pool_address = row["escrow_address"]
-    quiz_id      = row["id"]
-    quiz         = quizzes.get(code, {})
-    reward       = quiz.get("reward") or {}
-    pool_amount  = float(reward.get("poolAmount", 0))
-
-    if not body.txHash:
-        raise HTTPException(status_code=400, detail="txHash required")
-
-    # What the creator actually had to send = pool + 5%
-    if pool_address and pool_amount > 0:
-        fee_info      = calc_tournament_required_send(pool_amount)
-        expected_send = fee_info["totalSend"]   # pool_amount × 1.05
-
-        fee_info = calc_tournament_required_send(pool_amount)
-
-        pool_amount      = float(reward.get("poolAmount", 0))
-        platform_fee_zec = float(reward.get("platformFeeZec", 0))
-        expected_send    = round(pool_amount + platform_fee_zec, 8)
-
-        result = await verify_txid_to_address(
-            txid              = body.txHash,
-            expected_address  = pool_address,
-            expected_amount   = expected_send,
-            min_confirmations = 1,
-            sweep_fee         = platform_fee_zec,
-            sweep_memo        = f"tournament-fee:{code}",
-        )
-        if not result["verified"]:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Funding tx not confirmed: {result.get('reason')}. "
-                    f"Expected {expected_send:.8f} ZEC "
-                    f"({pool_amount:.8f} pool + {fee_info['platformFee']:.8f} platform fee)"
-                ),
-            )
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE zclash_quizzes
-            SET reward_is_funded=true,
-                reward_fund_tx_hash=$1,
-                reward_funded_at=NOW()
-            WHERE id=$2
-        """, body.txHash, quiz_id)
-        await conn.execute("""
-            UPDATE zclash_quiz_rewards
-            SET reward_is_funded=true, from_address=$1, funded_at=NOW()
-            WHERE quiz_id=$2
-        """, body.fromAddress, quiz_id)
-
-    if quiz.get("reward"):
-        quiz["reward"]["isFunded"]    = True
-        quiz["reward"]["fromAddress"] = body.fromAddress
-
-    await broadcast(code, {
-        "type":        "reward_funded",
-        "isFunded":    True,
-        "txHash":      body.txHash,
-        "poolAddress": pool_address,
-    })
-    return {"success": True}
+# (duplicate mark-funded route removed — the canonical, verified
+#  implementation lives below, after /api/quiz/create)
 
 """
 Funding routes for zclash_merged.py
@@ -3221,13 +3122,16 @@ async def create_duel(body: CreateDuelRequest):
                 SET username=EXCLUDED.username, last_seen_at=NOW()
         """, creator, body.creatorUsername)
 
-    rounds_data = await generate_duel_rounds(body.topic, body.questionCount)
-    code        = make_code()
-    invite      = normalize_address(body.inviteWallet) if body.inviteWallet else None
+    code   = make_code()
+    invite = normalize_address(body.inviteWallet) if body.inviteWallet else None
 
+    # Escrow first: if address creation fails we bail cheaply, instead of
+    # burning a ~15s AI generation and THEN 500ing (what the logs showed).
     escrows        = await create_duel_escrows(code)
     creator_escrow = escrows["creatorEscrow"]
     joiner_escrow  = escrows["joinerEscrow"]
+
+    rounds_data = await generate_duel_rounds(body.topic, body.questionCount)
 
     all_questions = [
         {**q, "timeLimit": rnd["timeLimit"]}
@@ -3620,9 +3524,14 @@ def _safe_duel(quiz: dict) -> dict:
 async def tournament_ws(ws: WebSocket, code: str):
     code = code.upper()
     if code not in quizzes:
+        # accept first — closing pre-accept surfaces as an opaque 403 to clients
+        await ws.accept()
+        await ws.send_text(json.dumps({"type": "error", "message": "Quiz not found"}))
         await ws.close(code=4004, reason="Quiz not found")
         return
     if quizzes[code].get("mode") == "duel":
+        await ws.accept()
+        await ws.send_text(json.dumps({"type": "error", "message": "Use /ws/duel/{code} for duels"}))
         await ws.close(code=4004, reason="Use /ws/duel/{code} for duels")
         return
 
@@ -3641,16 +3550,16 @@ async def tournament_ws(ws: WebSocket, code: str):
             msg_type     = msg.get("type")
             state        = game_state.get(code, {})
             quiz         = quizzes.get(code, {})
-            creator_addr = quiz.get("creatorAddress", "").lower()
+            creator_addr = quiz.get("creatorAddress", "")
 
             if msg_type == "identify":
                 wallet     = msg.get("walletAddress", "")
-                is_creator = wallet.lower() == creator_addr
+                is_creator = wallet == creator_addr
                 player_sockets.setdefault(code, {})[wallet] = ws
                 players_list = [
                     {"walletAddress": a, "username": p["username"], "avatarUrl": p.get("avatarUrl"),
                      "points": p.get("points", 0), "isReady": p.get("isReady", False)}
-                    for a, p in state.get("players", {}).items() if a.lower() != creator_addr
+                    for a, p in state.get("players", {}).items() if a != creator_addr
                 ]
                 await ws.send_text(json.dumps({
                     "type": "state_sync", "status": state.get("status", "waiting"),
@@ -3666,7 +3575,7 @@ async def tournament_ws(ws: WebSocket, code: str):
                 q_idx = state.get("current_q", -1)
                 if q_idx < 0 or state.get("status") != "active" or not wallet:
                     continue
-                if wallet.lower() == creator_addr:
+                if wallet == creator_addr:
                     continue
                 state["answers"].setdefault(q_idx, {})[wallet] = {
                     "answerId":  msg["answerId"],
@@ -3676,7 +3585,7 @@ async def tournament_ws(ws: WebSocket, code: str):
 
             elif msg_type == "set_ready":
                 wallet = msg.get("walletAddress", "")
-                if wallet.lower() == creator_addr:
+                if wallet == creator_addr:
                     continue
                 if wallet in state["players"]:
                     state["players"][wallet]["isReady"] = msg.get("isReady", True)
@@ -3685,7 +3594,7 @@ async def tournament_ws(ws: WebSocket, code: str):
                         "players": [
                             {"walletAddress": a, "username": p["username"], "avatarUrl": p.get("avatarUrl"),
                              "points": p.get("points", 0), "isReady": p.get("isReady", False)}
-                            for a, p in state["players"].items() if a.lower() != creator_addr
+                            for a, p in state["players"].items() if a != creator_addr
                         ],
                     })
 
@@ -3707,7 +3616,7 @@ async def tournament_ws(ws: WebSocket, code: str):
                     "type": "chat_message", "wallet": wallet,
                     "username": p_data.get("username", wallet[:6] + "..." + wallet[-4:]),
                     "avatarUrl": p_data.get("avatarUrl"), "text": raw_text,
-                    "isHost": wallet.lower() == creator_addr,
+                    "isHost": wallet == creator_addr,
                     "timestamp": int(time.time() * 1000),
                 }
                 chat_history.append(chat_msg)
@@ -3716,7 +3625,7 @@ async def tournament_ws(ws: WebSocket, code: str):
                 await broadcast(code, chat_msg)
 
             elif msg_type == "kick_player":
-                sender = msg.get("walletAddress", "").lower()
+                sender = msg.get("walletAddress", "")
                 target = msg.get("targetWallet", "")
                 if sender != creator_addr:
                     await ws.send_text(json.dumps({"type": "error", "message": "Only host can kick"}))
@@ -3735,12 +3644,12 @@ async def tournament_ws(ws: WebSocket, code: str):
                         "type": "player_list",
                         "players": [
                             {"walletAddress": a, "username": p["username"]}
-                            for a, p in state["players"].items() if a.lower() != creator_addr
+                            for a, p in state["players"].items() if a != creator_addr
                         ],
                     })
 
             elif msg_type == "start_quiz":
-                sender = msg.get("walletAddress", "").lower()
+                sender = msg.get("walletAddress", "")
                 if sender != creator_addr:
                     await ws.send_text(json.dumps({"type": "error", "message": "Only creator can start"}))
                     continue
@@ -3748,7 +3657,7 @@ async def tournament_ws(ws: WebSocket, code: str):
                     await ws.send_text(json.dumps({"type": "error", "message": "Already started"}))
                     continue
                 not_ready = [p["username"] for addr, p in state["players"].items()
-                             if addr.lower() != creator_addr and not p.get("isReady")]
+                             if addr != creator_addr and not p.get("isReady")]
                 if not_ready:
                     names  = ", ".join(not_ready[:3])
                     suffix = f" and {len(not_ready)-3} more" if len(not_ready) > 3 else ""
@@ -3779,9 +3688,13 @@ async def duel_ws(ws: WebSocket, code: str):
     import time as _time
     code = code.upper()
     if code not in quizzes:
+        await ws.accept()
+        await ws.send_text(json.dumps({"type": "error", "message": "Duel not found"}))
         await ws.close(code=4004, reason="Duel not found")
         return
     if quizzes[code].get("mode") != "duel":
+        await ws.accept()
+        await ws.send_text(json.dumps({"type": "error", "message": "Use /ws/quiz/{code} for tournaments"}))
         await ws.close(code=4004, reason="Use /ws/quiz/{code} for tournaments")
         return
 

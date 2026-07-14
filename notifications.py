@@ -56,7 +56,7 @@ class NotificationService:
         data: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Persist notification + push to live socket if connected. Returns notif id."""
-        recipient = recipient.lower()
+        recipient = recipient.strip()   # NOTE: t-addresses are case-sensitive — never lowercase
 
         # ── Per-type rate limiting ────────────────────────────────────────────
         if type_ in _RATE_LIMITS:
@@ -141,7 +141,7 @@ class NotificationService:
                   )
                 LIMIT 100
                 """,
-                creator.lower(),
+                creator.strip(),
             )
 
         logger.info(
@@ -258,7 +258,7 @@ class NotificationService:
                    WHERE recipient_wallet=$1
                    ORDER BY created_at DESC
                    LIMIT $2""",
-                wallet.lower(), limit,
+                wallet.strip(), limit,
             )
         return [_row_to_dict(r) for r in rows]
 
@@ -266,21 +266,21 @@ class NotificationService:
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE notifications SET is_read=TRUE WHERE id=$1 AND recipient_wallet=$2",
-                notif_id, wallet.lower(),
+                notif_id, wallet.strip(),
             )
 
     async def mark_all_read(self, wallet: str) -> None:
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE notifications SET is_read=TRUE WHERE recipient_wallet=$1",
-                wallet.lower(),
+                wallet.strip(),
             )
 
     async def unread_count(self, wallet: str) -> int:
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 "SELECT COUNT(*) FROM notifications WHERE recipient_wallet=$1 AND is_read=FALSE",
-                wallet.lower(),
+                wallet.strip(),
             )
 
     # ─── Internal push ────────────────────────────────────────────────────────

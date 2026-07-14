@@ -9,3 +9,6 @@ python-dotenv>=1.0.0
 cryptography>=42.0.0
 supabase==2.15.3
 python-multipart
+# local Zcash signing (ZCASH_MODE=local — Tatum gateway has no node wallet)
+ecdsa>=0.19.0
+pycryptodome>=3.20.0
