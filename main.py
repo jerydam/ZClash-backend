@@ -95,6 +95,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from models import (
     CheckAvailabilityRequest,
+    ConfirmWalletVerificationRequest,
     CreateDuelRequest,
     CreateQuizRequest,
     FinalizeRewardsRequest,
@@ -107,6 +108,7 @@ from models import (
     RematchRequest,
     RewardConfig,
     StakeOfferRequest,
+    StartWalletVerificationRequest,
     SyncProfileRequest,
     UpdateProfileRequest,
 )
@@ -116,12 +118,14 @@ from zcash_engine import (
     create_escrow_address,
     create_duel_escrows,
     create_tournament_pool,
+    create_verification_address,
     dispatch_tournament_prize,
     emergency_refund_single,
     get_escrow_balance,
     ping as zcash_ping,
     refund_both,
     settle_winner,
+    verify_address_ownership,
     verify_player_stake,
     verify_txid_to_address,
 )
@@ -1456,9 +1460,10 @@ app.add_middleware(
     allow_headers=["*"], allow_credentials=True,
 )
 
-quiz_router  = APIRouter(prefix="/api/quiz",  tags=["tournament"])
-duel_router  = APIRouter(prefix="/api/duel",  tags=["duel"])
-ws_router    = APIRouter(tags=["websocket"])
+quiz_router   = APIRouter(prefix="/api/quiz",   tags=["tournament"])
+duel_router   = APIRouter(prefix="/api/duel",   tags=["duel"])
+verify_router = APIRouter(prefix="/api/verify", tags=["verify"])
+ws_router     = APIRouter(tags=["websocket"])
 
 
 # ─── Health ───────────────────────────────────────────────────────────────────
@@ -1500,12 +1505,25 @@ async def get_player(wallet: str):
 
 _PROFILE_COLS = """
     wallet_address, username,
-    COALESCE(avatar_url,'') AS avatar_url,
-    COALESCE(bio,'')        AS bio,
-    COALESCE(email,'')      AS email,
-    COALESCE(phone,'')      AS phone
+    COALESCE(avatar_url,'')      AS avatar_url,
+    COALESCE(bio,'')             AS bio,
+    COALESCE(email,'')           AS email,
+    COALESCE(phone,'')           AS phone,
+    COALESCE(wallet_verified,FALSE) AS wallet_verified
 """
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_TADDR_RE    = re.compile(r"^t[13][a-km-zA-HJ-NP-Z1-9]{33}$")
+VERIFY_EXPIRY_MINUTES = 30
+VERIFY_MIN_AMOUNT_ZEC = 0.00001
+
+
+def _is_valid_taddress(address: str) -> bool:
+    if not address:
+        return False
+    address = address.strip()
+    if _TADDR_RE.match(address):
+        return True
+    return len(address) == 35 and (address.startswith("tm") or address.startswith("t2"))
 
 
 def _validate_username(username: str) -> Optional[str]:
@@ -1544,7 +1562,7 @@ async def sync_profile(body: SyncProfileRequest):
                     updated_at=now()
             RETURNING {_PROFILE_COLS}
         """, wallet, username, body.avatar_url or "", body.email or "")
-    return {"success": True, "profile": dict(rowapp = FastAPI)}
+    return {"success": True, "profile": dict(row)}
 
 
 @app.post("/api/profile/update")
@@ -1557,6 +1575,15 @@ async def update_profile(body: UpdateProfileRequest):
     if err:
         raise HTTPException(status_code=400, detail=err)
     async with pool.acquire() as conn:
+        verified_row = await conn.fetchrow(
+            "SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified FROM players WHERE wallet_address=$1",
+            wallet,
+        )
+        if not verified_row or not verified_row["wallet_verified"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Verify wallet ownership before editing your profile",
+            )
         conflict = await conn.fetchrow(
             "SELECT wallet_address FROM players WHERE LOWER(username)=LOWER($1) AND wallet_address!=$2",
             username, wallet,
@@ -1587,6 +1614,120 @@ async def check_availability(body: CheckAvailabilityRequest):
             body.value.strip(), normalize_address(body.current_wallet),
         )
     return {"available": not row, "message": "Available" if not row else "Username taken"}
+
+
+# ─── Wallet ownership verification ────────────────────────────────────────────
+# Proves the caller controls the t-address they claim, by requiring them to
+# spend from it: we hand out a one-time deposit address, they send any small
+# amount from their own wallet, and we check that address shows up in the
+# transaction's inputs (only the private-key holder can produce that).
+
+@verify_router.post("/wallet/start")
+async def start_wallet_verification(body: StartWalletVerificationRequest):
+    wallet = normalize_address(body.wallet_address)
+    if not wallet:
+        raise HTTPException(status_code=400, detail="wallet_address required")
+    if not _is_valid_taddress(wallet):
+        raise HTTPException(status_code=400, detail="Invalid Zcash t-address")
+
+    _check_rate_limit(f"verify-start:{wallet}")
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified,
+                   verify_address, verify_expires_at
+            FROM players WHERE wallet_address=$1
+        """, wallet)
+
+    if row and row["wallet_verified"]:
+        return {"success": True, "alreadyVerified": True}
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if row and row["verify_address"] and row["verify_expires_at"] and row["verify_expires_at"] > now:
+        return {
+            "success":       True,
+            "verifyAddress": row["verify_address"],
+            "minAmount":     VERIFY_MIN_AMOUNT_ZEC,
+            "expiresAt":     row["verify_expires_at"].isoformat(),
+        }
+
+    verify_address = await create_verification_address(wallet)
+    expires_at = now + datetime.timedelta(minutes=VERIFY_EXPIRY_MINUTES)
+
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO players (wallet_address, username, verify_address, verify_expires_at, updated_at)
+            VALUES ($1, $2, $3, $4, now())
+            ON CONFLICT (wallet_address) DO UPDATE
+                SET verify_address=EXCLUDED.verify_address,
+                    verify_expires_at=EXCLUDED.verify_expires_at,
+                    updated_at=now()
+        """, wallet, f"user_{wallet[-4:]}", verify_address, expires_at)
+
+    return {
+        "success":       True,
+        "verifyAddress": verify_address,
+        "minAmount":     VERIFY_MIN_AMOUNT_ZEC,
+        "expiresAt":     expires_at.isoformat(),
+    }
+
+
+@verify_router.post("/wallet/confirm")
+async def confirm_wallet_verification(body: ConfirmWalletVerificationRequest):
+    wallet = normalize_address(body.wallet_address)
+    txid   = (body.txid or "").strip()
+    if not wallet:
+        raise HTTPException(status_code=400, detail="wallet_address required")
+    if not txid:
+        raise HTTPException(status_code=400, detail="txid required")
+
+    _check_rate_limit(f"verify-confirm:{wallet}")
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified,
+                   verify_address, verify_expires_at
+            FROM players WHERE wallet_address=$1
+        """, wallet)
+
+    if row and row["wallet_verified"]:
+        return {"success": True, "verified": True, "alreadyVerified": True}
+
+    if not row or not row["verify_address"]:
+        raise HTTPException(status_code=400, detail="No pending verification — start again")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if row["verify_expires_at"] and row["verify_expires_at"] <= now:
+        raise HTTPException(status_code=400, detail="Verification window expired — start again")
+
+    result = await verify_address_ownership(
+        txid            = txid,
+        deposit_address = row["verify_address"],
+        claimed_address = wallet,
+    )
+
+    if not result["verified"]:
+        return {"success": False, "verified": False, "reason": result.get("reason")}
+
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            UPDATE players
+            SET wallet_verified=TRUE, verify_txid=$1, updated_at=now()
+            WHERE wallet_address=$2
+        """, txid, wallet)
+
+    return {"success": True, "verified": True, "amount": result.get("amount")}
+
+
+@verify_router.get("/wallet/{wallet}/status")
+async def wallet_verification_status(wallet: str):
+    wallet = normalize_address(wallet)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified FROM players WHERE wallet_address=$1",
+            wallet,
+        )
+    return {"verified": bool(row and row["wallet_verified"])}
 
 
 # ─── Ranks ────────────────────────────────────────────────────────────────────
@@ -3794,6 +3935,7 @@ async def presence_socket(ws: WebSocket):
 
 app.include_router(quiz_router)
 app.include_router(duel_router)
+app.include_router(verify_router)
 app.include_router(ws_router)
 
 # ─── Entry point ─────────────────────────────────────────────────────────────

@@ -10,8 +10,21 @@ CREATE TABLE IF NOT EXISTS players (
     total_wins       INTEGER DEFAULT 0,
     total_losses     INTEGER DEFAULT 0,
     total_earned     NUMERIC(18, 6) DEFAULT 0,
+    -- Wallet ownership verification (proves control via on-chain spend, see zcash_engine.verify_address_ownership)
+    wallet_verified    BOOLEAN DEFAULT FALSE,
+    verify_address     TEXT,                    -- one-time deposit address for a pending check
+    verify_expires_at  TIMESTAMPTZ,
+    verify_txid        TEXT,                    -- txid that proved ownership, once verified
     created_at       TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Migration for an existing live DB (this project has no migration runner —
+-- schema changes are applied by hand against Supabase). Run once:
+--
+--   ALTER TABLE players ADD COLUMN IF NOT EXISTS wallet_verified   BOOLEAN DEFAULT FALSE;
+--   ALTER TABLE players ADD COLUMN IF NOT EXISTS verify_address    TEXT;
+--   ALTER TABLE players ADD COLUMN IF NOT EXISTS verify_expires_at TIMESTAMPTZ;
+--   ALTER TABLE players ADD COLUMN IF NOT EXISTS verify_txid       TEXT;
 
 -- Core challenge table
 CREATE TABLE IF NOT EXISTS ai_challenges (

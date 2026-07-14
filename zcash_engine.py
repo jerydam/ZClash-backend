@@ -178,6 +178,94 @@ async def verify_txid_to_address(
         "reason":   f"No output to {expected_address} found in tx",
     }
 
+# ─── Wallet ownership verification ────────────────────────────────────────────
+
+DUST_THRESHOLD_ZEC = 0.00001
+
+async def create_verification_address(wallet: str) -> str:
+    """
+    Mint a fresh one-time deposit address for a wallet-ownership check.
+    Label: "verify:{wallet}" — lets us reverse-lookup later if needed.
+    """
+    return await _new_address(f"verify:{wallet}")
+
+
+async def verify_address_ownership(
+    txid:              str,
+    deposit_address:   str,
+    claimed_address:   str,
+    min_confirmations: int = 1,
+) -> dict:
+    """
+    Proves `claimed_address` is spendable by whoever submitted `txid`, by
+    checking it appears among the transaction's inputs (vin) — the only way
+    an input can be produced is by signing with that address's private key.
+
+    Also requires the same transaction to have paid `deposit_address` (the
+    one-time address we handed out for this check), so an attacker can't
+    reuse an unrelated transaction where the claimed address happens to be
+    an input.
+    """
+    try:
+        raw = await _rpc("getrawtransaction", [txid, 1])
+    except Exception as exc:
+        return {"verified": False, "reason": f"Cannot fetch tx: {exc}"}
+
+    confirmations = raw.get("confirmations", 0)
+    if confirmations < min_confirmations:
+        return {
+            "verified":      False,
+            "reason":        f"Only {confirmations} confirmation(s), need {min_confirmations}",
+            "confirmations": confirmations,
+        }
+
+    deposit_amount = None
+    for vout in raw.get("vout", []):
+        addresses = vout.get("scriptPubKey", {}).get("addresses", [])
+        if deposit_address in addresses:
+            amount = float(vout.get("value", 0))
+            if amount >= DUST_THRESHOLD_ZEC:
+                deposit_amount = amount
+            break
+
+    if deposit_amount is None:
+        return {
+            "verified": False,
+            "reason":   f"No output to {deposit_address} found in tx (or below dust threshold)",
+        }
+
+    input_addresses: set[str] = set()
+    for vin in raw.get("vin", []):
+        prev_txid = vin.get("txid")
+        prev_vout = vin.get("vout")
+        if prev_txid is None or prev_vout is None:
+            continue  # coinbase or malformed vin — skip
+        try:
+            prev_raw = await _rpc("getrawtransaction", [prev_txid, 1])
+        except Exception as exc:
+            logger.warning("verify_address_ownership: prevout fetch failed (%s): %s", prev_txid, exc)
+            continue
+        prev_vouts = prev_raw.get("vout", [])
+        if prev_vout >= len(prev_vouts):
+            continue
+        input_addresses.update(
+            prev_vouts[prev_vout].get("scriptPubKey", {}).get("addresses", [])
+        )
+
+    if claimed_address not in input_addresses:
+        return {
+            "verified": False,
+            "reason":   "Deposit received, but not sent from the claimed wallet address",
+        }
+
+    return {
+        "verified":      True,
+        "amount":        deposit_amount,
+        "confirmations": confirmations,
+        "txid":          txid,
+    }
+
+
 # Kept for backward-compat
 async def verify_player_stake(
     escrow_address:   str,

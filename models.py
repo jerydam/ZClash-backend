@@ -177,6 +177,17 @@ class CheckAvailabilityRequest(BaseModel):
     current_wallet: str
 
 
+# ─── Wallet verification models ───────────────────────────────────────────────
+
+class StartWalletVerificationRequest(BaseModel):
+    wallet_address: str
+
+
+class ConfirmWalletVerificationRequest(BaseModel):
+    wallet_address: str
+    txid:           str
+
+
 # ─── Notification output ──────────────────────────────────────────────────────
 
 class NotificationOut(BaseModel):
