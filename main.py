@@ -1581,15 +1581,6 @@ async def update_profile(body: UpdateProfileRequest):
     if err:
         raise HTTPException(status_code=400, detail=err)
     async with pool.acquire() as conn:
-        verified_row = await conn.fetchrow(
-            "SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified FROM players WHERE wallet_address=$1",
-            wallet,
-        )
-        if not verified_row or not verified_row["wallet_verified"]:
-            raise HTTPException(
-                status_code=403,
-                detail="Verify wallet ownership before editing your profile",
-            )
         conflict = await conn.fetchrow(
             "SELECT wallet_address FROM players WHERE LOWER(username)=LOWER($1) AND wallet_address!=$2",
             username, wallet,
