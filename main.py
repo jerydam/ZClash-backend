@@ -974,11 +974,6 @@ async def _db_insert_duel_participant(conn, duel_id, wallet, username,
         VALUES ($1,$2,$3,$4)
         ON CONFLICT (duel_id, wallet_address) DO NOTHING
     """, duel_id, wallet, username, escrow_address)
-    for tier in reward.distribution:
-        await conn.execute("""
-            INSERT INTO zclash_quiz_reward_tiers (quiz_id, rank, percentage, amount)
-            VALUES ($1,$2,$3,$4)
-        """, quiz_id, tier.rank, tier.pct, tier.amount)
 
 
 async def _db_upsert_participant(quiz_id, wallet: str, username: str, avatar_url: Optional[str] = None):
