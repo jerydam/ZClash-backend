@@ -3317,7 +3317,33 @@ def _safe_duel(quiz: dict) -> dict:
     safe["rounds"] = strip_duel_answers({"rounds": safe.get("rounds", [])})["rounds"]
     safe.pop("description", None)  # don't leak raw rounds JSON
     return safe
+def _duel_out(d: dict) -> dict:
+    """Uniform frontend payload regardless of source (memory or DB row)."""
+    def g(*keys, default=None):
+        return next((d[k] for k in keys if d.get(k) is not None), default)
+    return {
+        **{k: v for k, v in d.items() if k != "description"},   # never leak rounds JSON
+        "creator":       g("creatorAddress", "creator_address", default=""),
+        "creatorName":   g("creatorUsername", "creator_username", default=""),
+        "stake":         float(g("stakeAmount", "stake_amount", default=0)),
+        "token":         "ZEC",
+        "isPublic":      bool(g("isPublic", "is_public", default=True)),
+        "escrowAddress": g("escrowAddress", "escrow_address"),
+        "creatorEscrow": g("creatorEscrow", "creator_escrow"),
+        "joinerEscrow":  g("joinerEscrow", "joiner_escrow"),
+        "status":        d.get("status"),
+    }
 
+@duel_router.get("/{code}")
+async def get_duel(code: str):
+    code = code.upper()
+    if code in quizzes and quizzes[code].get("mode") == "duel":
+        return {"success": True, "duel": _duel_out(_safe_duel(quizzes[code]))}
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM zclash_duels WHERE code=$1", code)
+        if not row:
+            raise HTTPException(status_code=404, detail="Duel not found")
+    return {"success": True, "duel": _duel_out(dict(row))}
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # WEBSOCKETS
