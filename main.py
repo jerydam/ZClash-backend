@@ -820,6 +820,84 @@ async def load_active_quizzes():
     logger.info("[Startup] Loaded %d active/waiting quizzes", len(quizzes))
 
 
+async def load_active_duels():
+    """Reload waiting/active duels from zclash_duels into memory.
+    Duels store their questions inline in `description` (rounds_data JSON),
+    so there's no separate questions/options join here."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM zclash_duels WHERE status IN ('waiting','active')"
+        )
+        if not rows:
+            return
+        duel_ids = [r["id"] for r in rows]
+        participants = await conn.fetch(
+            "SELECT * FROM zclash_duel_participants WHERE duel_id = ANY($1)",
+            duel_ids,
+        )
+        p_map = collections.defaultdict(list)
+        for p in participants:
+            p_map[p["duel_id"]].append(p)
+
+        loaded = 0
+        for row in rows:
+            code = row["code"].upper()
+            if code in quizzes:
+                continue  # already in memory
+            try:
+                rounds_data = json.loads(row["description"]) if row["description"] else {}
+            except (json.JSONDecodeError, TypeError):
+                rounds_data = {}
+            rounds = rounds_data.get("rounds", [])
+            all_q = [
+                {**q, "timeLimit": rnd.get("timeLimit", 30)}
+                for rnd in rounds for q in rnd.get("questions", [])
+            ]
+            quiz = {
+                "mode":            "duel",
+                "code":            code,
+                "db_id":           str(row["id"]),
+                "title":           row["title"],
+                "description":     row["description"],
+                "topic":           row["topic"],
+                "creatorAddress":  row["creator_address"],
+                "creatorUsername": row["creator_username"],
+                "coverImageUrl":   row["cover_image_url"],
+                "escrowAddress":   row["escrow_address"],
+                "creatorEscrow":   row["creator_escrow"],
+                "joinerEscrow":    row["joiner_escrow"],
+                "stakeAmount":     float(row["stake_amount"] or 0),
+                "platformFeeZec":  float(row["platform_fee_zec"] or 0),
+                "inviteWallet":    row["invite_wallet"],
+                "isPublic":        row["is_public"],
+                "status":          row["status"],
+                "isAiGenerated":   row["is_ai_generated"],
+                "rounds":          rounds,
+                "totalQuestions":  len(all_q),
+            }
+            state = {**_fresh_state(row["status"]), "currentQuestion": None, "answers": {}}
+            for p in p_map[row["id"]]:
+                addr = p["wallet_address"]
+                state["players"][addr] = {
+                    "walletAddress": addr,
+                    "username":      p["username"],
+                    "avatarUrl":     None,
+                    "points":        p.get("final_points", 0),
+                    "escrowAddress": p.get("escrow_address"),
+                    "txVerified":    p.get("tx_verified", False),
+                    "txid":          p.get("tx_hash"),
+                    "ready":         p.get("ready", False),
+                    "joinedAt":      row["created_at"].timestamp() * 1000,
+                }
+            quizzes[code]        = quiz
+            game_state[code]     = state
+            connections[code]    = []
+            player_sockets[code] = {}
+            loaded += 1
+
+    logger.info("[Startup] Loaded %d active/waiting duels", loaded)
+
+
 async def _db_insert_quiz(conn, code: str, mode: str, title: str, description: str,
                           creator_address: str, creator_username: str,
                           cover_image_url: Optional[str], is_ai: bool,
@@ -866,6 +944,36 @@ async def _db_insert_reward(conn, quiz_id, reward: RewardConfig):
             (quiz_id, pool_amount, pool_zatoshis, total_winners, distribution_type)
         VALUES ($1,$2,$3,$4,$5)
     """, quiz_id, reward.poolAmount, pool_zatoshis, reward.totalWinners, reward.distributionType)
+
+
+async def _db_insert_duel(conn, code, title, description, topic,
+                          creator_address, creator_username, cover_image_url,
+                          stake_amount, escrow_address, creator_escrow,
+                          joiner_escrow, platform_fee_zec, zec_price,
+                          invite_wallet, is_public):
+    """Insert a duel into its OWN table (zclash_duels), never zclash_quizzes."""
+    return await conn.fetchval("""
+        INSERT INTO zclash_duels
+            (code, title, description, topic, cover_image_url,
+             creator_address, creator_username, status, is_public, is_ai_generated,
+             stake_amount, escrow_address, creator_escrow, joiner_escrow,
+             platform_fee_zec, zec_price_at_creation, invite_wallet)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'waiting',$8,TRUE,$9,$10,$11,$12,$13,$14,$15)
+        RETURNING id
+    """, code, title, description, topic, cover_image_url,
+         creator_address, creator_username, is_public,
+         stake_amount, escrow_address, creator_escrow, joiner_escrow,
+         platform_fee_zec, zec_price, invite_wallet)
+
+
+async def _db_insert_duel_participant(conn, duel_id, wallet, username,
+                                      escrow_address=None):
+    await conn.execute("""
+        INSERT INTO zclash_duel_participants
+            (duel_id, wallet_address, username, escrow_address)
+        VALUES ($1,$2,$3,$4)
+        ON CONFLICT (duel_id, wallet_address) DO NOTHING
+    """, duel_id, wallet, username, escrow_address)
     for tier in reward.distribution:
         await conn.execute("""
             INSERT INTO zclash_quiz_reward_tiers (quiz_id, rank, percentage, amount)
@@ -913,7 +1021,7 @@ async def _db_finalize_duel(quiz_id: str, winner: Optional[str], code: str):
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("""
-                UPDATE zclash_quizzes
+                UPDATE zclash_duels
                 SET status='finished', finished_at=NOW(), winner_address=$1
                 WHERE id=$2
             """, winner, quiz_id)
@@ -921,7 +1029,7 @@ async def _db_finalize_duel(quiz_id: str, winner: Optional[str], code: str):
             await conn.execute("""
                 UPDATE players SET total_duels = COALESCE(total_duels,0) + 1
                 WHERE wallet_address IN (
-                    SELECT wallet_address FROM zclash_quiz_participants WHERE quiz_id=$1
+                    SELECT wallet_address FROM zclash_duel_participants WHERE duel_id=$1
                 )
             """, quiz_id)
             if winner:
@@ -932,8 +1040,8 @@ async def _db_finalize_duel(quiz_id: str, winner: Optional[str], code: str):
                 await conn.execute("""
                     UPDATE players SET total_losses=COALESCE(total_losses,0)+1
                     WHERE wallet_address IN (
-                        SELECT wallet_address FROM zclash_quiz_participants
-                        WHERE quiz_id=$1 AND wallet_address!=$2
+                        SELECT wallet_address FROM zclash_duel_participants
+                        WHERE duel_id=$1 AND wallet_address!=$2
                     )
                 """, quiz_id, winner)
 
@@ -1214,7 +1322,7 @@ async def run_duel_loop(code: str):
     if quiz_db_id:
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE zclash_quizzes SET status='active', started_at=NOW() WHERE id=$1",
+                "UPDATE zclash_duels SET status='active', started_at=NOW() WHERE id=$1",
                 quiz_db_id,
             )
 
@@ -2221,7 +2329,7 @@ async def get_duel(code: str):
         return {"success": True, "duel": _safe_duel(quizzes[code])}
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT * FROM zclash_quizzes WHERE code=$1 AND mode='duel'", code
+            "SELECT * FROM zclash_duels WHERE code=$1", code
         )
         if not row:
             raise HTTPException(status_code=404, detail="Duel not found")
@@ -2257,7 +2365,7 @@ async def join_duel(code: str, body: JoinDuelRequest):
         """, joiner, body.username)
         if quiz.get("db_id"):
             await conn.execute("""
-                INSERT INTO zclash_quiz_participants (quiz_id, wallet_address, username)
+                INSERT INTO zclash_duel_participants (duel_id, wallet_address, username)
                 VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
             """, quiz["db_id"], joiner, body.username)
 
@@ -2293,7 +2401,7 @@ async def get_escrow_info(code: str):
     else:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT escrow_address, stake_amount FROM zclash_quizzes WHERE code=$1 AND mode='duel'", code
+                "SELECT escrow_address, stake_amount FROM zclash_duels WHERE code=$1", code
             )
         if not row:
             raise HTTPException(status_code=404, detail="Duel not found")
@@ -2344,7 +2452,7 @@ async def sync_stake(code: str, body: dict):
     if quiz.get("db_id"):
         async with pool.acquire() as conn:
             await conn.execute("""
-                UPDATE zclash_quiz_participants SET tx_verified=TRUE
+                UPDATE zclash_duel_participants SET tx_verified=TRUE
                 WHERE quiz_id=$1 AND wallet_address=$2
             """, quiz["db_id"], wallet)
 
@@ -2364,7 +2472,7 @@ async def on_chain_confirmed(code: str, body: dict):
     if quiz.get("db_id") and player_wallet:
         async with pool.acquire() as conn:
             await conn.execute("""
-                UPDATE zclash_quiz_participants SET tx_hash=$1
+                UPDATE zclash_duel_participants SET tx_hash=$1
                 WHERE quiz_id=$2 AND wallet_address=$3
             """, txid, quiz["db_id"], player_wallet)
     return {"success": True, "txid": txid}
@@ -2407,7 +2515,7 @@ async def emergency_refund(code: str, body: dict):
         txid = await emergency_refund_single(wallet, stake_per_player, code)
         if quiz.get("db_id"):
             async with pool.acquire() as conn:
-                await conn.execute("UPDATE zclash_quizzes SET status='finished' WHERE id=$1", quiz["db_id"])
+                await conn.execute("UPDATE zclash_duels SET status='finished' WHERE id=$1", quiz["db_id"])
         return {"success": True, "txid": txid, "refundedZEC": stake_per_player}
 
     if elapsed < CHALLENGE_EXPIRY_S * 2:
@@ -2418,7 +2526,7 @@ async def emergency_refund(code: str, body: dict):
     tx1, tx2 = await refund_both(wallets_list[0], wallets_list[1], stake_per_player, code)
     if quiz.get("db_id"):
         async with pool.acquire() as conn:
-            await conn.execute("UPDATE zclash_quizzes SET status='finished' WHERE id=$1", quiz["db_id"])
+            await conn.execute("UPDATE zclash_duels SET status='finished' WHERE id=$1", quiz["db_id"])
     return {"success": True, "txid1": tx1, "txid2": tx2, "refundedZEC": stake_per_player}
 
 
@@ -2475,7 +2583,7 @@ async def pre_lobby_accept(code: str, body: dict):
     if quiz.get("db_id"):
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE zclash_quizzes SET stake_amount=$1 WHERE id=$2", amount, quiz["db_id"]
+                "UPDATE zclash_duels SET stake_amount=$1 WHERE id=$2", amount, quiz["db_id"]
             )
     await broadcast(code, {
         "type": "pre_lobby_accepted", "amount": amount,
@@ -2540,7 +2648,7 @@ async def request_rematch(code: str, body: RematchRequest):
             q_objects = [QuizQuestion(**q) for q in all_questions]
             await _db_insert_questions(conn, quiz_id, q_objects)
             await conn.execute("""
-                INSERT INTO zclash_quiz_participants (quiz_id, wallet_address, username) VALUES ($1,$2,$3)
+                INSERT INTO zclash_duel_participants (duel_id, wallet_address, username) VALUES ($1,$2,$3)
             """, quiz_id, requester, req_username)
 
     game_state[new_code]["players"][requester] = {
@@ -2600,9 +2708,9 @@ async def duel_history(wallet: str, limit: int = Query(default=10, le=50)):
         rows = await conn.fetch("""
             SELECT q.code, q.title, q.stake_amount, q.status,
                    q.winner_address, q.created_at, q.finished_at
-            FROM zclash_quizzes q
-            JOIN zclash_quiz_participants p ON p.quiz_id = q.id
-            WHERE p.wallet_address=$1 AND q.mode='duel'
+            FROM zclash_duels q
+            JOIN zclash_duel_participants p ON p.duel_id = q.id
+            WHERE p.wallet_address=$1
             ORDER BY q.created_at DESC LIMIT $2
         """, normalize_address(wallet), limit)
     return {"success": True, "history": [dict(r) for r in rows]}
@@ -2732,9 +2840,9 @@ async def verify_stake(code: str, body: dict):
     if quiz.get("db_id"):
         async with pool.acquire() as conn:
             await conn.execute("""
-                UPDATE zclash_quiz_participants
+                UPDATE zclash_duel_participants
                 SET tx_verified=TRUE, tx_hash=$1
-                WHERE quiz_id=$2 AND wallet_address=$3
+                WHERE duel_id=$2 AND wallet_address=$3
             """, txid, quiz["db_id"], wallet)
 
     await broadcast(code, {
@@ -3189,33 +3297,20 @@ async def create_duel(body: CreateDuelRequest):
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-            quiz_id = await _db_insert_quiz(
-                conn, code, "duel",
-                quiz["title"], json.dumps(rounds_data),
+            duel_id = await _db_insert_duel(
+                conn, code,
+                quiz["title"], json.dumps(rounds_data), body.topic,
                 creator, body.creatorUsername, body.coverImageUrl,
-                True, 30, 2, None,
-                escrow_address=creator_escrow,
-                stake_amount=body.stakeAmount,
-                invite_wallet=invite,
+                body.stakeAmount, creator_escrow, creator_escrow,
+                joiner_escrow, platform_fee_zec, zec_price,
+                invite, body.isPublic,
             )
-            quiz["db_id"] = str(quiz_id)
-
-            await conn.execute("""
-                UPDATE zclash_quizzes
-                SET creator_escrow=$1,
-                    joiner_escrow=$2,
-                    platform_fee_zec=$3,
-                    zec_price_at_creation=$4
-                WHERE id=$5
-            """, creator_escrow, joiner_escrow, platform_fee_zec, zec_price, quiz_id)
-
-            q_objects = [QuizQuestion(**q) for q in all_questions]
-            await _db_insert_questions(conn, quiz_id, q_objects)
-
-            await conn.execute("""
-                INSERT INTO zclash_quiz_participants (quiz_id, wallet_address, username)
-                VALUES ($1,$2,$3)
-            """, quiz_id, creator, body.creatorUsername)
+            quiz["db_id"] = str(duel_id)
+            # Duels store questions inline in description (rounds_data) — no
+            # separate questions table, matching how the duel loader reads them.
+            await _db_insert_duel_participant(
+                conn, duel_id, creator, body.creatorUsername, creator_escrow
+            )
 
     game_state[code]["players"][creator] = {
         "walletAddress": creator,
@@ -3296,7 +3391,7 @@ async def join_duel(code: str, body: JoinDuelRequest):
         """, joiner, body.username)
         if quiz.get("db_id"):
             await conn.execute("""
-                INSERT INTO zclash_quiz_participants (quiz_id, wallet_address, username)
+                INSERT INTO zclash_duel_participants (duel_id, wallet_address, username)
                 VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
             """, quiz["db_id"], joiner, body.username)
 
@@ -3400,9 +3495,9 @@ async def verify_stake(code: str, body: dict):
     if quiz.get("db_id"):
         async with pool.acquire() as conn:
             await conn.execute("""
-                UPDATE zclash_quiz_participants
+                UPDATE zclash_duel_participants
                 SET tx_verified=TRUE, tx_hash=$1
-                WHERE quiz_id=$2 AND wallet_address=$3
+                WHERE duel_id=$2 AND wallet_address=$3
             """, txid, quiz["db_id"], wallet)
 
     await broadcast(code, {
@@ -3440,7 +3535,7 @@ async def get_escrow_info(code: str, walletAddress: str = ""):
             row = await conn.fetchrow("""
                 SELECT escrow_address, creator_escrow, joiner_escrow,
                        stake_amount, platform_fee_zec
-                FROM zclash_quizzes WHERE code=$1 AND mode='duel'
+                FROM zclash_duels WHERE code=$1
             """, code)
         if not row:
             raise HTTPException(status_code=404, detail="Duel not found")
