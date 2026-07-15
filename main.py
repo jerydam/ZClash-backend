@@ -1923,11 +1923,15 @@ async def get_quiz(code: str):
         "distributionType": row.get("distribution_type") or "equal",
         "isFunded": row.get("reward_is_funded") or False,
         "fromAddress": row.get("from_address"),
+        "poolAddress": row.get("escrow_address"),          # ← ADD
+        "platformFeeZec": float(row.get("platform_fee_zec") or 0),   # ← ADD (lets frontend show exact totalSend)
+        "totalSend": round(pool_amt + float(row.get("platform_fee_zec") or 0), 8),  # ← ADD
     } if pool_amt > 0 else None
     return {
         "success": True,
         "quiz": {
             **dict(row),
+            "escrowAddress": row.get("escrow_address"), 
             "mode":         row.get("mode", "tournament"),
             "reward":       reward,
             "rewardsReady": row.get("rewards_distributed"),
@@ -2763,20 +2767,12 @@ async def create_quiz(body: CreateQuizRequest):
     if body.reward and body.reward.poolAmount > 0:
         zec_price    = await get_zec_usd_price()
         min_pool_zec = usd_to_zec(5.00, zec_price)
-
         if body.reward.poolAmount < min_pool_zec:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Minimum pool is $5.00 USD "
-                    f"({min_pool_zec:.6f} ZEC at ${zec_price:.2f})"
-                ),
-            )
-
-        # Lock fee in ZEC at creation time — never recalculate from USD again
+            raise HTTPException(status_code=400, detail=(
+                f"Minimum pool is $5.00 USD ({min_pool_zec:.6f} ZEC at ${zec_price:.2f})"
+            ))
         platform_fee_zec = round(body.reward.poolAmount * TOURNAMENT_FEE_PCT, 8)
         pool_address     = await create_tournament_pool(code)
-
         reward_dict = {
             **body.reward.model_dump(),
             "tokenSymbol":    "ZEC",
