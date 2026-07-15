@@ -1570,17 +1570,6 @@ async def sync_profile(body: SyncProfileRequest):
         """, wallet, username, body.avatar_url or "", body.email or "")
     return {"success": True, "profile": dict(row)}
 
-@app.get("/api/profile/user/{username}")
-async def get_profile_by_username(username: str):
-    username = username.strip()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            f"SELECT {_PROFILE_COLS} FROM players WHERE LOWER(username)=LOWER($1)",
-            username,
-        )
-    if not row:
-        return {"success": False, "profile": None}
-    return {"success": True, "profile": dict(row)}
 
 @app.post("/api/profile/update")
 async def update_profile(body: UpdateProfileRequest):
@@ -1592,6 +1581,15 @@ async def update_profile(body: UpdateProfileRequest):
     if err:
         raise HTTPException(status_code=400, detail=err)
     async with pool.acquire() as conn:
+        verified_row = await conn.fetchrow(
+            "SELECT COALESCE(wallet_verified,FALSE) AS wallet_verified FROM players WHERE wallet_address=$1",
+            wallet,
+        )
+        if not verified_row or not verified_row["wallet_verified"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Verify wallet ownership before editing your profile",
+            )
         conflict = await conn.fetchrow(
             "SELECT wallet_address FROM players WHERE LOWER(username)=LOWER($1) AND wallet_address!=$2",
             username, wallet,
@@ -1830,6 +1828,17 @@ async def mark_all_read(wallet: str):
 
 @quiz_router.get("/list")
 async def list_quizzes(mode: Optional[str] = None):
+    # This is the TOURNAMENT list endpoint. Duels have their own lobby
+    # (/api/duel/lobby) and must never appear here — otherwise the tournament
+    # page renders duels. Force the filter to 'tournament' regardless of what
+    # the caller passes; the only other accepted value is an explicit
+    # 'tournament', and 'duel' is rejected so it can't be used to pull duels.
+    if mode and mode != "tournament":
+        raise HTTPException(
+            status_code=400,
+            detail="/api/quiz/list only serves tournaments — use /api/duel/lobby for duels",
+        )
+    mode = "tournament"
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
             SELECT q.id, q.code, q.mode, q.title, q.description, q.cover_image_url,
@@ -1842,13 +1851,14 @@ async def list_quizzes(mode: Optional[str] = None):
             FROM zclash_quizzes q
             LEFT JOIN zclash_quiz_rewards     r ON r.quiz_id = q.id
             LEFT JOIN zclash_quiz_participants p ON p.quiz_id = q.id
+            WHERE q.mode = 'tournament'
             GROUP BY q.id, r.pool_amount, r.total_winners, r.reward_is_funded
             ORDER BY q.created_at DESC LIMIT 100
         """)
 
     result = []
     for row in rows:
-        if mode and row["mode"] != mode:
+        if row["mode"] != "tournament":
             continue
         code         = row["code"].upper()
         db_count     = int(row["player_count"] or 0)
@@ -1900,6 +1910,14 @@ async def get_quiz(code: str):
         """, code)
     if not row:
         raise HTTPException(status_code=404, detail="Quiz not found")
+    # This loader serves TOURNAMENTS only. A duel code must go through
+    # /api/duel/{code}; loading it here returns tournament-shaped data the
+    # duel lobby can't parse ("failed to load quiz"). Redirect the caller.
+    if row.get("mode") == "duel":
+        raise HTTPException(
+            status_code=409,
+            detail="This code is a duel — load it via /api/duel/{code}",
+        )
     state    = game_state.get(code, {})
     pool_amt = float(row["pool_amount"]) if row.get("pool_amount") else 0
     reward   = {
