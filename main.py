@@ -1054,89 +1054,6 @@ async def _mark_quiz_distributed(quiz_id: str):
 # TOURNAMENT GAME LOOP
 # ═══════════════════════════════════════════════════════════════════════════════
 
-async def dispatch_tournament_rewards(code: str, final_lb: List[dict]):
-    quiz       = quizzes.get(code)
-    reward_cfg = quiz.get("reward") if quiz else None
-    if not reward_cfg or reward_cfg.get("poolAmount", 0) <= 0:
-        return
-    if not reward_cfg.get("isFunded"):
-        logger.warning("[%s] Reward not funded — skipping dispatch", code)
-        return
-
-    await asyncio.sleep(2)
-    creator_addr  = quiz.get("creatorAddress", "")
-    pool_amount   = float(reward_cfg["poolAmount"])
-    dist_type     = reward_cfg.get("distributionType", "equal")
-    distribution  = reward_cfg.get("distribution", [])
-    total_winners = int(reward_cfg.get("totalWinners", 1))
-    quiz_db_id    = quiz.get("db_id")
-
-    valid = [e for e in final_lb if e["walletAddress"] != creator_addr]
-    if not valid:
-        return
-
-    winners: List[FinalizeWinner] = []
-
-    if dist_type == "equal":
-        actual      = valid[:total_winners]
-        amount_each = round(pool_amount / len(actual), 8)
-        for p in actual:
-            winners.append(FinalizeWinner(address=p["walletAddress"], amount=amount_each, rank=p["rank"]))
-    elif dist_type == "quadratic":
-        actual  = valid[:total_winners]
-        weights = [math.sqrt(max(p.get("points", 0), 0)) for p in actual]
-        total_w = sum(weights)
-        for i, p in enumerate(actual):
-            if total_w > 0:
-                amt = round(pool_amount * weights[i] / total_w, 8)
-                if amt > 0:
-                    winners.append(FinalizeWinner(address=p["walletAddress"], amount=amt, rank=p["rank"]))
-    elif dist_type in ("custom_tiers", "custom"):
-        for tier in distribution:
-            rank = int(tier.get("rank", 0))
-            amt  = round(float(tier.get("amount", 0)), 8)
-            if rank < 1 or amt <= 0:
-                continue
-            player = next((e for e in valid if e.get("rank") == rank), None)
-            if player:
-                winners.append(FinalizeWinner(address=player["walletAddress"], amount=amt, rank=rank))
-
-    if not winners:
-        return
-
-    amounts_list = [{"address": w.address, "amount": w.amount} for w in winners]
-    try:
-        opid = await zcash_rpc("z_sendmany", [ZCLASH_PLATFORM_ADDR, amounts_list, 1, 0.0001])
-        txid = await wait_for_zec_send(opid)
-        logger.info("[%s] ZEC sent txid=%s", code, txid)
-
-        if quiz_db_id:
-            async with pool.acquire() as conn:
-                for w in winners:
-                    p_entry  = next((p for p in valid if p["walletAddress"] == w.address), None)
-                    username = p_entry.get("username", "") if p_entry else ""
-                    points   = p_entry.get("points", 0)   if p_entry else 0
-                    await conn.execute("""
-                        INSERT INTO zclash_quiz_reward_payouts
-                            (quiz_id, wallet_address, username, rank, points, amount_zec, status, tx_hash)
-                        VALUES ($1,$2,$3,$4,$5,$6,'sent',$7)
-                        ON CONFLICT (quiz_id, wallet_address) DO UPDATE
-                            SET amount_zec=EXCLUDED.amount_zec, rank=EXCLUDED.rank,
-                                status=CASE WHEN zclash_quiz_reward_payouts.status='claimed'
-                                            THEN 'claimed' ELSE 'sent' END,
-                                tx_hash=EXCLUDED.tx_hash
-                    """, quiz_db_id, w.address, username, w.rank, points, w.amount, txid)
-            await _mark_quiz_distributed(quiz_db_id)
-
-        await broadcast(code, {
-            "type":    "rewards_dispatched",
-            "txid":    txid,
-            "winners": [{"address": w.address, "amount": w.amount, "rank": w.rank} for w in winners],
-            "message": "ZEC rewards sent!",
-        })
-    except Exception as exc:
-        logger.error("[%s] Tournament reward dispatch failed: %s", code, exc)
-        traceback.print_exc()
 
 
 async def internal_reward_processor():
@@ -1279,30 +1196,6 @@ async def run_tournament_loop(code: str, start_from: int = 0):
 # DUEL GAME LOOP
 # ═══════════════════════════════════════════════════════════════════════════════
 
-async def _settle_duel(code: str, winner: Optional[str], quiz: dict):
-    escrow_address   = quiz.get("escrowAddress", "")
-    stake_per_player = float(quiz.get("stakeAmount", 0))
-    players          = game_state.get(code, {}).get("players", {})
-    wallets          = [w for w in players]
-    total_staked     = stake_per_player * 2
-
-    if not escrow_address or total_staked <= 0:
-        logger.info("[%s] No escrow stake to settle", code)
-        return
-
-    try:
-        if winner:
-            txid = await settle_winner(winner, total_staked, code)
-            logger.info("[%s] Duel settled winner=%s tx=%s", code, winner, txid)
-            await broadcast(code, {"type": "settled", "winner": winner, "txid": txid})
-        else:
-            if len(wallets) < 2:
-                return
-            tx1, tx2 = await refund_both(wallets[0], wallets[1], stake_per_player, code)
-            logger.info("[%s] Duel tied — refunded both tx1=%s tx2=%s", code, tx1, tx2)
-            await broadcast(code, {"type": "settled", "winner": None, "tx1": tx1, "tx2": tx2})
-    except Exception as exc:
-        logger.error("[%s] Duel settle failed: %s", code, exc)
 
 
 async def run_duel_loop(code: str):
@@ -2331,85 +2224,8 @@ async def get_duel(code: str):
     return {"success": True, "duel": dict(row)}
 
 
-@duel_router.post("/{code}/join")
-async def join_duel(code: str, body: JoinDuelRequest):
-    code   = code.upper()
-    joiner = normalize_address(body.walletAddress)
-
-    if code not in quizzes:
-        raise HTTPException(status_code=404, detail="Duel not found")
-
-    quiz  = quizzes[code]
-    state = game_state[code]
-
-    if quiz.get("mode") != "duel":
-        raise HTTPException(status_code=400, detail="Not a duel — use /api/quiz/{code}/join")
-    if state["status"] != "waiting":
-        raise HTTPException(status_code=400, detail="Duel not open")
-
-    players = state["players"]
-    if len(players) >= 2:
-        raise HTTPException(status_code=400, detail="Duel is full")
-    if joiner in players:
-        return {"success": True, "escrowAddress": quiz["escrowAddress"], "duel": _safe_duel(quiz)}
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO players (wallet_address, username, last_seen_at) VALUES ($1,$2,NOW())
-            ON CONFLICT (wallet_address) DO UPDATE SET last_seen_at=NOW()
-        """, joiner, body.username)
-        if quiz.get("db_id"):
-            await conn.execute("""
-                INSERT INTO zclash_duel_participants (duel_id, wallet_address, username)
-                VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
-            """, quiz["db_id"], joiner, body.username)
-
-    players[joiner] = {
-        "walletAddress": joiner, "username": body.username, "avatarUrl": None,
-        "points": 0, "txVerified": False, "ready": False, "joinedAt": utc_now_ms(),
-    }
-
-    creator = quiz.get("creatorAddress", "")
-    if notif:
-        asyncio.create_task(notif.notify_player_joined(code, body.username, creator))
-
-    await broadcast(code, {
-        "type":          "player_joined",
-        "player":        {"walletAddress": joiner, "username": body.username},
-        "escrowAddress": quiz["escrowAddress"],
-        "stakeAmount":   quiz["stakeAmount"],
-    })
-    return {
-        "success":       True,
-        "escrowAddress": quiz["escrowAddress"],
-        "stakeAmount":   quiz["stakeAmount"],
-        "duel":          _safe_duel(quiz),
-    }
 
 
-@duel_router.get("/{code}/escrow")
-async def get_escrow_info(code: str):
-    code = code.upper()
-    if code in quizzes:
-        escrow = quizzes[code].get("escrowAddress", "")
-        stake  = float(quizzes[code].get("stakeAmount", 0))
-    else:
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT escrow_address, stake_amount FROM zclash_duels WHERE code=$1", code
-            )
-        if not row:
-            raise HTTPException(status_code=404, detail="Duel not found")
-        escrow = row["escrow_address"]
-        stake  = float(row["stake_amount"])
-    balance = await get_escrow_balance(escrow)
-    return {
-        "success":        True,
-        "escrowAddress":  escrow,
-        "balanceZEC":     balance,
-        "stakePerPlayer": stake,
-        "totalExpected":  stake * 2,
-    }
 
 
 @duel_router.post("/{code}/sync-stake")
@@ -2778,130 +2594,11 @@ async def get_fee_info(stakeAmount: float = 0.0, poolAmount: float = 0.0):
 # VERIFY STAKE  —  checks stake + platform fee, not just stake
 # ════════════════════════════════════════════════════════════════════════════
 
-@duel_router.post("/{code}/verify-stake")
-async def verify_stake(code: str, body: dict):
-    code   = code.upper()
-    wallet = normalize_address(body.get("walletAddress", ""))
-    txid   = (body.get("txid") or "").strip()
-
-    if not wallet:
-        raise HTTPException(status_code=400, detail="walletAddress required")
-    if not txid:
-        raise HTTPException(status_code=400, detail="txid required")
-    if code not in quizzes:
-        raise HTTPException(status_code=404, detail="Duel not found")
-
-    quiz   = quizzes[code]
-    state  = game_state[code]
-    player = state["players"].get(wallet)
-
-    if not player:
-        raise HTTPException(status_code=403, detail="You are not in this duel")
-
-    if player.get("txVerified"):
-        return {"success": True, "verified": True, "cached": True, "txid": player.get("txid")}
-
-    player_escrow = player.get("escrowAddress")
-    if not player_escrow:
-        raise HTTPException(status_code=500, detail="No escrow address for this player")
-
-    # Use the ZEC amount locked at creation time — no USD conversion here
-    stake = float(quiz.get("stakeAmount", 0))
-
-    # Platform fee was also locked at creation time in ZEC
-    platform_fee_zec = float(quiz.get("platformFeeZec", 0))
-
-    result = await verify_txid_to_address(
-        txid              = txid,
-        expected_address  = player_escrow,
-        expected_amount   = stake,
-        min_confirmations = 1,
-        sweep_fee         = platform_fee_zec,
-        sweep_memo        = f"duel-fee:{code}:{wallet[:8]}",
-    )
-
-    if not result["verified"]:
-        return {
-            "success":        False,
-            "verified":       False,
-            "reason":         result.get("reason"),
-            "escrowAddress":  player_escrow,
-            "expectedAmount": stake,
-        }
-
-    player["txVerified"] = True
-    player["txid"]       = txid
-
-    if quiz.get("db_id"):
-        async with pool.acquire() as conn:
-            await conn.execute("""
-                UPDATE zclash_duel_participants
-                SET tx_verified=TRUE, tx_hash=$1
-                WHERE duel_id=$2 AND wallet_address=$3
-            """, txid, quiz["db_id"], wallet)
-
-    await broadcast(code, {
-        "type": "stake_verified", "wallet": wallet,
-        "txid": txid, "amount": result["amount"],
-        "confirmations": result["confirmations"],
-    })
-    await _maybe_auto_start_duel(code)
-
-    return {
-        "success": True, "verified": True,
-        "txid": txid, "amount": result["amount"],
-        "confirmations": result["confirmations"],
-        "escrowAddress": player_escrow,
-    }
     
 # ════════════════════════════════════════════════════════════════════════════
 # DUEL SETTLEMENT  —  replace _settle_duel() in zclash_merged.py
 # ════════════════════════════════════════════════════════════════════════════
 
-async def _settle_duel(code: str, winner: Optional[str], quiz: dict):
-    """
-    Called at end of duel game loop.
-
-    Each player deposited:  stake + PLATFORM_FEE_PER_PLAYER
-    zcashd wallet controls both escrow addresses so it can spend from either.
-
-    Winner:  receives stake × 2  (platform fees stay in wallet, swept later)
-    Tie:     each player receives their stake back  (platform fees kept)
-    """
-    stake_amount = float(quiz.get("stakeAmount", 0))
-    players      = game_state.get(code, {}).get("players", {})
-    wallets      = list(players.keys())
-
-    if stake_amount <= 0:
-        logger.info("[%s] No stake — skipping settlement", code)
-        return
-
-    try:
-        if winner:
-            txid = await settle_duel_winner(winner, stake_amount, code)
-            logger.info("[%s] Duel settled  winner=%s  tx=%s", code, winner, txid)
-            await broadcast(code, {
-                "type":   "settled",
-                "winner": winner,
-                "txid":   txid,
-                "payout": round(stake_amount * 2 - ZCASH_TX_FEE, 8),
-            })
-        else:
-            if len(wallets) < 2:
-                logger.warning("[%s] Tie but < 2 wallets", code)
-                return
-            tx1, tx2 = await settle_duel_tie(wallets[0], wallets[1], stake_amount, code)
-            logger.info("[%s] Duel tie  tx1=%s  tx2=%s", code, tx1, tx2)
-            await broadcast(code, {
-                "type":    "settled",
-                "winner":  None,
-                "tx1":     tx1,
-                "tx2":     tx2,
-                "refund":  round(stake_amount - ZCASH_TX_FEE, 8),
-            })
-    except Exception as exc:
-        logger.error("[%s] Duel settle failed: %s", code, exc)
-        traceback.print_exc()
 
 
 # ════════════════════════════════════════════════════════════════════════════
